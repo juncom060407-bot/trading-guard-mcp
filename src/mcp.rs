@@ -15,6 +15,13 @@ pub const SERVER_NAME: &str = "trading-guard-mcp";
 pub const SERVER_VERSION: &str = env!("CARGO_PKG_VERSION");
 
 #[derive(Debug, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct PauseArgs {
+    paused: bool,
+    reason: Option<String>,
+}
+
+#[derive(Debug, Deserialize)]
 struct RpcRequest {
     #[serde(default)]
     jsonrpc: Option<String>,
@@ -60,8 +67,7 @@ fn order_properties(require_key_hint: bool) -> Value {
         "order_type": {"type": "string", "enum": ["market", "limit"], "default": "market"},
         "limit_price": {"type": ["string", "number"]},
         "reference_price": {"type": ["string", "number"], "description": "Price used to estimate notional and simulate fills."},
-        "market": {"type": "string", "enum": ["US", "KR"], "default": "US"},
-        "at": {"type": "string", "description": "Optional RFC 3339 evaluation time (testing / replay). Defaults to now."}
+        "market": {"type": "string", "enum": ["US", "KR"], "default": "US"}
     })
 }
 
@@ -69,10 +75,11 @@ fn order_properties(require_key_hint: bool) -> Value {
 pub fn tool_definitions() -> Value {
     let order_schema = |required_key: bool| {
         let mut props = order_properties(required_key);
-        let _ = &mut props;
         if required_key {
             schema(props, &["idempotency_key", "symbol", "side", "quantity"])
         } else {
+            props["at"] =
+                json!({"type": "string", "description": "Optional RFC 3339 evaluation time."});
             schema(props, &["symbol", "side", "quantity"])
         }
     };
@@ -121,18 +128,18 @@ pub fn tool_definitions() -> Value {
         },
         {
             "name": "guard_pause",
-            "description": "Set or toggle the global PAUSED kill switch. Omit 'paused' to toggle.",
+            "description": "Set the global PAUSED kill switch explicitly.",
             "inputSchema": schema(json!({
                 "paused": {"type": "boolean"},
                 "reason": {"type": "string"}
-            }), &[])
+            }), &["paused"])
         }
     ])
 }
 
-fn parse_at(args: &Value) -> Result<DateTime<Utc>, String> {
+fn parse_at(engine: &Engine, args: &Value) -> Result<DateTime<Utc>, String> {
     match args.get("at") {
-        None | Some(Value::Null) => Ok(Utc::now()),
+        None | Some(Value::Null) => Ok(engine.now()),
         Some(Value::String(s)) => DateTime::parse_from_rfc3339(s)
             .map(|d| d.with_timezone(&Utc))
             .map_err(|_| format!("invalid 'at' timestamp: {s}")),
@@ -185,16 +192,16 @@ async fn call_tool(engine: &Engine, name: &str, args: Value) -> Result<Value, St
     }
     let out = match name {
         "guard_status" => {
-            let at = parse_at(&args)?;
+            let at = parse_at(engine, &args)?;
             tool_ok(serde_json::to_value(engine.status(at).await).unwrap_or(Value::Null))
         }
         "market_session_check" => {
-            let at = parse_at(&args)?;
+            let at = parse_at(engine, &args)?;
             let market = parse_market(&args)?;
             tool_ok(serde_json::to_value(engine.market_session(market, at)).unwrap_or(Value::Null))
         }
         "order_validate" => {
-            let at = parse_at(&args)?;
+            let at = parse_at(engine, &args)?;
             let req = parse_order(&args)?;
             match engine.validate(req, at).await {
                 Ok(r) => tool_ok(serde_json::to_value(r).unwrap_or(Value::Null)),
@@ -202,15 +209,15 @@ async fn call_tool(engine: &Engine, name: &str, args: Value) -> Result<Value, St
             }
         }
         "order_submit" => {
-            let at = parse_at(&args)?;
+            // Discard legacy client timestamps. The engine samples its clock.
             let req = parse_order(&args)?;
-            match engine.submit(req, at).await {
+            match engine.submit(req).await {
                 Ok(r) => tool_ok(serde_json::to_value(r).unwrap_or(Value::Null)),
                 Err(e) => engine_err(e),
             }
         }
         "order_cancel" => {
-            let at = parse_at(&args)?;
+            let at = parse_at(engine, &args)?;
             let order_id = args.get("order_id").and_then(Value::as_str);
             let key = args.get("idempotency_key").and_then(Value::as_str);
             match engine.cancel(order_id, key, at).await {
@@ -228,16 +235,9 @@ async fn call_tool(engine: &Engine, name: &str, args: Value) -> Result<Value, St
             Err(e) => engine_err(e),
         },
         "guard_pause" => {
-            let paused = match args.get("paused") {
-                None | Some(Value::Null) => None,
-                Some(Value::Bool(b)) => Some(*b),
-                Some(_) => return Err("'paused' must be a boolean".into()),
-            };
-            let reason = args
-                .get("reason")
-                .and_then(Value::as_str)
-                .map(str::to_string);
-            match engine.set_paused(paused, reason, Utc::now()).await {
+            let PauseArgs { paused, reason } =
+                serde_json::from_value(args).map_err(|e| e.to_string())?;
+            match engine.set_paused(paused, reason).await {
                 Ok(p) => tool_ok(json!({"paused": p})),
                 Err(e) => engine_err(e),
             }
@@ -247,8 +247,30 @@ async fn call_tool(engine: &Engine, name: &str, args: Value) -> Result<Value, St
     Ok(out)
 }
 
+fn valid_initialize(params: &Value) -> bool {
+    params["protocolVersion"] == PROTOCOL_VERSION
+        && params["capabilities"].is_object()
+        && ["name", "version"].iter().all(|field| {
+            params["clientInfo"][*field]
+                .as_str()
+                .is_some_and(|s| !s.trim().is_empty())
+        })
+}
+
 /// Handle one JSON-RPC message. Returns None for notifications.
 pub async fn handle_message(engine: &Arc<Engine>, message: Value) -> Option<Value> {
+    if !message.is_object()
+        || message
+            .get("id")
+            .is_some_and(|id| !(id.is_string() || id.is_i64() || id.is_u64()))
+    {
+        return Some(rpc_error(
+            Value::Null,
+            -32600,
+            "invalid request or id",
+            None,
+        ));
+    }
     let req: RpcRequest = match serde_json::from_value(message) {
         Ok(r) => r,
         Err(e) => {
@@ -263,9 +285,6 @@ pub async fn handle_message(engine: &Arc<Engine>, message: Value) -> Option<Valu
     let is_notification = req.id.is_none();
     let id = req.id.clone().unwrap_or(Value::Null);
     if req.jsonrpc.as_deref() != Some("2.0") {
-        if is_notification {
-            return None;
-        }
         return Some(rpc_error(id, -32600, "jsonrpc must be \"2.0\"", None));
     }
     if is_notification {
@@ -274,6 +293,9 @@ pub async fn handle_message(engine: &Arc<Engine>, message: Value) -> Option<Valu
     }
 
     let response = match req.method.as_str() {
+        "initialize" if !req.params.as_ref().is_some_and(valid_initialize) => rpc_error(
+            id, -32602, format!("initialize requires protocolVersion {PROTOCOL_VERSION}, capabilities and clientInfo with name and version"), None,
+        ),
         "initialize" => rpc_result(
             id,
             json!({
@@ -307,7 +329,7 @@ pub async fn handle_message(engine: &Arc<Engine>, message: Value) -> Option<Valu
     Some(response)
 }
 
-/// Handle a request body that may be a single message or a batch.
+/// MCP 2025-06-18 accepts one message per POST.
 pub async fn handle_body(engine: &Arc<Engine>, body: &[u8]) -> Option<Value> {
     let parsed: Value = match serde_json::from_slice(body) {
         Ok(v) => v,
@@ -320,23 +342,5 @@ pub async fn handle_body(engine: &Arc<Engine>, body: &[u8]) -> Option<Value> {
             ))
         }
     };
-    match parsed {
-        Value::Array(items) => {
-            if items.is_empty() {
-                return Some(rpc_error(Value::Null, -32600, "empty batch", None));
-            }
-            let mut out = Vec::new();
-            for item in items {
-                if let Some(resp) = handle_message(engine, item).await {
-                    out.push(resp);
-                }
-            }
-            if out.is_empty() {
-                None
-            } else {
-                Some(Value::Array(out))
-            }
-        }
-        other => handle_message(engine, other).await,
-    }
+    handle_message(engine, parsed).await
 }

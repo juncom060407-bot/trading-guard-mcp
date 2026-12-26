@@ -44,7 +44,7 @@ pub fn router(state: AppState) -> Router {
 }
 
 async fn health(State(state): State<AppState>) -> impl IntoResponse {
-    let status = state.engine.status(chrono::Utc::now()).await;
+    let status = state.engine.status(state.engine.now()).await;
     Json(json!({
         "status": "ok",
         "service": mcp::SERVER_NAME,
@@ -77,7 +77,53 @@ pub fn bearer_authorized(headers: &HeaderMap, expected: &[u8; 32]) -> bool {
     presented.ct_eq(expected).into()
 }
 
+fn allowed_origin(origin: &str, allowlist: &[String]) -> bool {
+    let Some((scheme, host_port)) = origin.split_once("://") else {
+        return false;
+    };
+    if !matches!(scheme, "http" | "https") || host_port.contains('@') {
+        return false;
+    }
+    let Ok(authority) = host_port.parse::<axum::http::uri::Authority>() else {
+        return false;
+    };
+    let host = authority.host();
+    if host.len() != host_port.len() && authority.port_u16().is_none() {
+        return false;
+    }
+    host.eq_ignore_ascii_case("localhost")
+        || host == "[::1]"
+        || host
+            .parse::<std::net::Ipv4Addr>()
+            .is_ok_and(|ip| ip.is_loopback())
+        || allowlist.iter().any(|allowed| allowed == origin)
+}
+
 async fn mcp_endpoint(State(state): State<AppState>, headers: HeaderMap, body: Bytes) -> Response {
+    let mut origins = headers.get_all(header::ORIGIN).iter();
+    if let Some(origin) = origins.next() {
+        if origins.next().is_some()
+            || !origin
+                .to_str()
+                .is_ok_and(|s| allowed_origin(s, &state.engine.config().allowed_origins))
+        {
+            return StatusCode::FORBIDDEN.into_response();
+        }
+    }
+    let mut types = headers.get_all(header::CONTENT_TYPE).iter();
+    if !types
+        .next()
+        .and_then(|v| v.to_str().ok())
+        .and_then(|v| v.split(';').next())
+        .is_some_and(|v| v.trim().eq_ignore_ascii_case("application/json"))
+        || types.next().is_some()
+    {
+        return StatusCode::UNSUPPORTED_MEDIA_TYPE.into_response();
+    }
+    let mut versions = headers.get_all("mcp-protocol-version").iter();
+    if versions.next().is_some_and(|v| v != mcp::PROTOCOL_VERSION) || versions.next().is_some() {
+        return StatusCode::BAD_REQUEST.into_response();
+    }
     if let Some(expected) = &state.token_hash {
         if !bearer_authorized(&headers, expected) {
             return (

@@ -41,6 +41,8 @@ pub struct GuardConfig {
     pub reference_prices: BTreeMap<String, Decimal>,
     /// Optional calendar override file (relative paths resolve against the config directory).
     pub calendar_override_path: Option<PathBuf>,
+    /// Additional exact HTTP(S) origins accepted on the MCP endpoint.
+    pub allowed_origins: Vec<String>,
     /// Ledger file name inside the data directory.
     pub ledger_file: String,
     /// Maximum accepted length (in characters) of an idempotency key.
@@ -62,6 +64,7 @@ impl Default for GuardConfig {
             paper_starting_cash: d(100_000),
             reference_prices: BTreeMap::new(),
             calendar_override_path: None,
+            allowed_origins: Vec::new(),
             ledger_file: "audit-ledger.json".to_string(),
             max_idempotency_key_len: default_max_idempotency_key_len(),
         }
@@ -104,6 +107,14 @@ impl GuardConfig {
         }
         cfg.normalize();
         cfg.validate()?;
+        if path
+            .file_name()
+            .is_some_and(|n| n.eq_ignore_ascii_case(&cfg.ledger_file))
+        {
+            return Err(ConfigError::Invalid(
+                "ledger_file conflicts with the config file".into(),
+            ));
+        }
         Ok(cfg)
     }
 
@@ -150,12 +161,14 @@ impl GuardConfig {
             return Err(invalid("reference_prices must be positive"));
         }
         let name = Path::new(&self.ledger_file);
-        if self.ledger_file.is_empty()
-            || name.components().count() != 1
-            || self.ledger_file == "."
-            || self.ledger_file == ".."
-        {
+        if name.file_name() != Some(name.as_os_str()) {
             return Err(invalid("ledger_file must be a plain file name"));
+        }
+        if [crate::ledger::LOCK_FILE, "config.json"]
+            .iter()
+            .any(|reserved| self.ledger_file.eq_ignore_ascii_case(reserved))
+        {
+            return Err(invalid("ledger_file conflicts with a reserved filename"));
         }
         Ok(())
     }
@@ -186,6 +199,21 @@ mod tests {
         .unwrap();
         assert!(GuardConfig::load(&p).is_err());
         std::fs::write(&p, r#"{"ledger_file": "../x.json"}"#).unwrap();
+        assert!(GuardConfig::load(&p).is_err());
+    }
+
+    #[test]
+    fn reserved_ledger_filenames_are_rejected() {
+        for name in [".ledger.lock", "config.json", ".ledger.lock/"] {
+            let cfg = GuardConfig {
+                ledger_file: name.into(),
+                ..Default::default()
+            };
+            assert!(cfg.validate().is_err());
+        }
+        let dir = tempfile::tempdir().unwrap();
+        let p = dir.path().join("custom.json");
+        std::fs::write(&p, r#"{"ledger_file":"custom.json"}"#).unwrap();
         assert!(GuardConfig::load(&p).is_err());
     }
 

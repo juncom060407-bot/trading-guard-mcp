@@ -34,6 +34,10 @@ struct Cli {
     #[arg(long, env = "TRADING_GUARD_CALENDAR")]
     calendar: Option<PathBuf>,
 
+    /// Freeze the server clock at an RFC 3339 instant for paper simulation.
+    #[arg(long, value_name = "RFC3339")]
+    sim_time: Option<chrono::DateTime<chrono::Utc>>,
+
     /// Simulate fills without changing paper cash or positions.
     #[arg(long)]
     paper_dry_run: bool,
@@ -110,6 +114,14 @@ async fn run() -> Result<(), Box<dyn std::error::Error>> {
     )
     .await?;
 
+    let engine = match cli.sim_time {
+        Some(at) => {
+            eprintln!("simulation clock fixed at {at}");
+            engine.with_clock(move || at)
+        }
+        None => engine,
+    };
+
     let token = std::env::var("TRADING_GUARD_TOKEN").ok();
     let auth = token.as_deref().is_some_and(|t| !t.trim().is_empty());
     if !auth && !cli.bind.ip().is_loopback() {
@@ -121,7 +133,9 @@ async fn run() -> Result<(), Box<dyn std::error::Error>> {
     }
     let app = router(AppState::new(Arc::new(engine), token.as_deref()));
 
-    let listener = tokio::net::TcpListener::bind(cli.bind).await?;
+    let listener = tokio::net::TcpListener::bind(cli.bind)
+        .await
+        .map_err(|e| format!("cannot bind HTTP listener: {e}"))?;
     eprintln!(
         "trading-guard-mcp {} listening on http://{} (auth: {})",
         env!("CARGO_PKG_VERSION"),

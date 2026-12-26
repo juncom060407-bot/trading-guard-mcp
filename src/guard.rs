@@ -6,6 +6,7 @@ use chrono::{DateTime, Utc};
 use rust_decimal::Decimal;
 use serde::{Deserialize, Serialize};
 
+use crate::broker::estimated_fill;
 use crate::calendar::{Market, MarketCalendar, SessionInfo};
 use crate::config::GuardConfig;
 use crate::model::{OrderRequest, OrderType, Reason};
@@ -107,10 +108,13 @@ pub fn evaluate(
         }
     }
 
-    let price_used = match request.order_type {
-        OrderType::Limit => request.limit_price,
-        OrderType::Market => resolved_price,
-    };
+    let price_used = estimated_fill(
+        request.order_type,
+        request.side,
+        request.limit_price,
+        request.reference_price.or(resolved_price),
+    )
+    .map(|(price, _)| price);
     let mut notional_overflow = false;
     let estimated_notional = match price_used {
         Some(p) if p > Decimal::ZERO && request.quantity > Decimal::ZERO => {

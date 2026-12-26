@@ -40,6 +40,27 @@ impl BrokerOrder {
     }
 }
 
+/// Return the execution or reservation price and whether the order fills now.
+pub(crate) fn estimated_fill(
+    order_type: OrderType,
+    side: Side,
+    limit_price: Option<Decimal>,
+    reference: Option<Decimal>,
+) -> Option<(Decimal, bool)> {
+    match order_type {
+        OrderType::Market => reference.map(|p| (p, true)),
+        OrderType::Limit => {
+            let limit = limit_price?;
+            match (reference, side) {
+                (Some(r), Side::Buy) if r <= limit => Some((r, true)),
+                (Some(r), Side::Sell) if r >= limit => Some((r, true)),
+                (Some(_), _) => Some((limit, false)),
+                (None, _) => Some((limit, true)),
+            }
+        }
+    }
+}
+
 /// Broker response to a submission.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(tag = "result", rename_all = "snake_case")]
@@ -72,6 +93,9 @@ pub enum BrokerError {
 /// Minimal async broker interface.
 pub trait BrokerAdapter: Send + Sync {
     fn name(&self) -> &'static str;
+    fn reference_price(&self, _symbol: &str) -> Option<Decimal> {
+        None
+    }
     fn submit_order<'a>(
         &'a self,
         order: &'a BrokerOrder,
@@ -120,130 +144,105 @@ impl PaperBrokerAdapter {
         st.prices.insert(symbol.trim().to_ascii_uppercase(), price);
     }
 
-    pub fn reference_price(&self, symbol: &str) -> Option<Decimal> {
-        let st = self.state.lock().expect("paper state lock");
-        st.prices.get(symbol).copied()
-    }
-
-    /// Fill price for a marketable order: buys pay the ask-side reference,
-    /// sells receive it. Limit orders never fill worse than their limit.
-    fn fill_price(order: &BrokerOrder, reference: Option<Decimal>) -> Option<(Decimal, bool)> {
-        match order.order_type {
-            OrderType::Market => reference.map(|p| (p, true)),
-            OrderType::Limit => {
-                let limit = order.limit_price?;
-                match (reference, order.side) {
-                    (Some(r), Side::Buy) if r <= limit => Some((r, true)),
-                    (Some(r), Side::Sell) if r >= limit => Some((r, true)),
-                    (Some(_), _) => Some((limit, false)),
-                    (None, _) => Some((limit, true)),
-                }
-            }
-        }
-    }
-
+    /// Calculate every fallible update before committing cash or positions.
     fn apply_fill(st: &mut PaperState, order: &BrokerOrder, price: Decimal) -> Result<(), String> {
-        let value = order.quantity * price;
-        match order.side {
+        let value = Self::check_fill(st, order, price)?;
+        let current = st.positions.get(&order.symbol);
+        let held = current.map_or(Decimal::ZERO, |p| p.quantity);
+        let average = current.map_or(Decimal::ZERO, |p| p.average_price);
+        let (cash, quantity, average_price) = match order.side {
             Side::Buy => {
-                if st.cash < value {
-                    return Err(format!(
-                        "insufficient paper cash: need {value}, available {}",
-                        st.cash
-                    ));
-                }
-                st.cash -= value;
-                let pos = st
-                    .positions
-                    .entry(order.symbol.clone())
-                    .or_insert(Position {
-                        symbol: order.symbol.clone(),
-                        quantity: Decimal::ZERO,
-                        average_price: Decimal::ZERO,
-                    });
-                let new_qty = pos.quantity + order.quantity;
-                pos.average_price = (pos.average_price * pos.quantity + value) / new_qty;
-                pos.quantity = new_qty;
+                let cash = st.cash.checked_sub(value).ok_or("paper cash overflow")?;
+                let quantity = held
+                    .checked_add(order.quantity)
+                    .ok_or("position overflow")?;
+                let average_price = average
+                    .checked_mul(held)
+                    .and_then(|cost| cost.checked_add(value))
+                    .and_then(|total| total.checked_div(quantity))
+                    .ok_or("average price overflow")?;
+                (cash, quantity, average_price)
             }
-            Side::Sell => {
-                let held = st
-                    .positions
-                    .get(&order.symbol)
-                    .map(|p| p.quantity)
-                    .unwrap_or(Decimal::ZERO);
-                if held < order.quantity {
-                    return Err(format!(
-                        "insufficient paper position in {}: need {}, held {held}",
-                        order.symbol, order.quantity
-                    ));
-                }
-                st.cash += value;
-                if let Some(pos) = st.positions.get_mut(&order.symbol) {
-                    pos.quantity -= order.quantity;
-                    if pos.quantity.is_zero() {
-                        st.positions.remove(&order.symbol);
-                    }
-                }
-            }
+            Side::Sell => (
+                st.cash.checked_add(value).ok_or("paper cash overflow")?,
+                held.checked_sub(order.quantity)
+                    .ok_or("position overflow")?,
+                average,
+            ),
+        };
+        st.cash = cash;
+        if quantity.is_zero() {
+            st.positions.remove(&order.symbol);
+        } else {
+            st.positions.insert(
+                order.symbol.clone(),
+                Position {
+                    symbol: order.symbol.clone(),
+                    quantity,
+                    average_price,
+                },
+            );
         }
         Ok(())
     }
 
-    /// Check affordability without mutating state (used for dry-run and working orders).
-    fn check_fill(st: &PaperState, order: &BrokerOrder, price: Decimal) -> Result<(), String> {
-        let value = order.quantity * price;
+    fn check_fill(st: &PaperState, order: &BrokerOrder, price: Decimal) -> Result<Decimal, String> {
+        if order.quantity <= Decimal::ZERO || price <= Decimal::ZERO {
+            return Err("paper fill requires positive quantity and price".into());
+        }
+        let value = order
+            .quantity
+            .checked_mul(price)
+            .ok_or("paper notional overflow")?;
         match order.side {
-            Side::Buy if st.cash < value => Err(format!(
-                "insufficient paper cash: need {value}, available {}",
-                st.cash
-            )),
+            Side::Buy if st.cash < value => {
+                return Err(format!(
+                    "insufficient paper cash: need {value}, available {}",
+                    st.cash
+                ))
+            }
             Side::Sell => {
                 let held = st
                     .positions
                     .get(&order.symbol)
-                    .map(|p| p.quantity)
-                    .unwrap_or(Decimal::ZERO);
+                    .map_or(Decimal::ZERO, |p| p.quantity);
                 if held < order.quantity {
-                    Err(format!(
+                    return Err(format!(
                         "insufficient paper position in {}: need {}, held {held}",
                         order.symbol, order.quantity
-                    ))
-                } else {
-                    Ok(())
+                    ));
                 }
             }
-            Side::Buy => Ok(()),
+            Side::Buy => {}
         }
+        Ok(value)
     }
 
-    /// Rebuild cash and positions from previously filled orders after restart.
-    pub fn restore_from_orders(&self, orders: &[OrderRecord]) {
+    /// The engine supplies the latest snapshots in ledger sequence order.
+    pub fn restore_from_orders(&self, orders: &[OrderRecord]) -> Result<(), BrokerError> {
         let mut st = self.state.lock().expect("paper state lock");
-        let mut ordered: Vec<&OrderRecord> = orders.iter().collect();
-        ordered.sort_by(|a, b| {
-            a.created_at
-                .cmp(&b.created_at)
-                .then(a.order_id.cmp(&b.order_id))
-        });
-        for record in ordered {
-            if record.dry_run {
-                continue;
+        let mut recovered = st.clone();
+        for record in orders.iter().filter(|r| !r.dry_run) {
+            match record.status {
+                OrderStatus::Submitted => {
+                    let order = BrokerOrder::from_record(record, record.request.reference_price);
+                    recovered.working.insert(order.order_id.clone(), order);
+                }
+                OrderStatus::Filled => {
+                    if record.filled_quantity != Some(record.request.quantity) {
+                        return Err(BrokerError::Other("invalid paper fill quantity".into()));
+                    }
+                    let price = record
+                        .fill_price
+                        .ok_or_else(|| BrokerError::Other("missing fill price".into()))?;
+                    let order = BrokerOrder::from_record(record, Some(price));
+                    Self::apply_fill(&mut recovered, &order, price).map_err(BrokerError::Other)?;
+                }
+                _ => {}
             }
-            let filled = record.status == OrderStatus::Filled
-                || (record.status == OrderStatus::Cancelled && record.fill_price.is_some());
-            if record.status == OrderStatus::Submitted {
-                let order = BrokerOrder::from_record(record, record.request.reference_price);
-                st.working.insert(order.order_id.clone(), order);
-            }
-            if !filled || record.status == OrderStatus::Cancelled {
-                continue;
-            }
-            let Some(price) = record.fill_price else {
-                continue;
-            };
-            let order = BrokerOrder::from_record(record, Some(price));
-            let _ = Self::apply_fill(&mut st, &order, price);
         }
+        *st = recovered;
+        Ok(())
     }
 
     pub fn snapshot(&self) -> (Decimal, Vec<Position>) {
@@ -253,6 +252,11 @@ impl PaperBrokerAdapter {
 }
 
 impl BrokerAdapter for PaperBrokerAdapter {
+    fn reference_price(&self, symbol: &str) -> Option<Decimal> {
+        let st = self.state.lock().expect("paper state lock");
+        st.prices.get(symbol).copied()
+    }
+
     fn name(&self) -> &'static str {
         if self.dry_run {
             "paper-dry-run"
@@ -270,7 +274,9 @@ impl BrokerAdapter for PaperBrokerAdapter {
             let reference = order
                 .reference_price
                 .or_else(|| st.prices.get(&order.symbol).copied());
-            let Some((price, marketable)) = Self::fill_price(order, reference) else {
+            let Some((price, marketable)) =
+                estimated_fill(order.order_type, order.side, order.limit_price, reference)
+            else {
                 return Ok(SubmitOutcome::Rejected {
                     reason: "no reference price available for market order".into(),
                 });
@@ -286,7 +292,7 @@ impl BrokerAdapter for PaperBrokerAdapter {
             }
             if self.dry_run {
                 return Ok(match Self::check_fill(&st, order, price) {
-                    Ok(()) => SubmitOutcome::Filled {
+                    Ok(_) => SubmitOutcome::Filled {
                         price,
                         quantity: order.quantity,
                     },
@@ -294,7 +300,7 @@ impl BrokerAdapter for PaperBrokerAdapter {
                 });
             }
             Ok(match Self::apply_fill(&mut st, order, price) {
-                Ok(()) => SubmitOutcome::Filled {
+                Ok(_) => SubmitOutcome::Filled {
                     price,
                     quantity: order.quantity,
                 },
@@ -375,6 +381,24 @@ mod tests {
         let pos = b.get_positions().await.unwrap();
         assert_eq!(pos.len(), 1);
         assert_eq!(pos[0].quantity, d("6"));
+    }
+
+    #[tokio::test]
+    async fn overflow_rejects_without_poisoning_or_changing_balances() {
+        let b = PaperBrokerAdapter::new(Decimal::MAX, false);
+        let mut req = order("buy", Side::Buy, "1", OrderType::Market, None);
+        b.submit_order(&req).await.unwrap();
+        let before = b.snapshot();
+        req.side = Side::Sell;
+        req.reference_price = Some(d("101"));
+        for quantity in [Decimal::ONE, Decimal::MAX] {
+            req.quantity = quantity;
+            let result = b.submit_order(&req).await.unwrap();
+            assert!(
+                matches!(result, SubmitOutcome::Rejected { reason } if reason.contains("overflow"))
+            );
+            assert_eq!(b.snapshot(), before);
+        }
     }
 
     #[tokio::test]

@@ -3,15 +3,16 @@
 
 use std::collections::BTreeMap;
 use std::fs::File;
+use std::future::Future;
 use std::sync::Arc;
 
 use chrono::{DateTime, Utc};
 use rust_decimal::Decimal;
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
-use tokio::sync::Mutex;
+use tokio::sync::{Mutex, OwnedMutexGuard};
 
-use crate::broker::{BrokerAdapter, BrokerOrder, Position, SubmitOutcome};
+use crate::broker::{BrokerAdapter, BrokerError, BrokerOrder, Position, SubmitOutcome};
 use crate::calendar::{Market, MarketCalendar, SessionInfo};
 use crate::config::GuardConfig;
 use crate::guard::{self, DailyUsage, GuardDecision};
@@ -30,7 +31,9 @@ pub enum EngineError {
     NotCancellable { order_id: String, status: String },
     #[error(transparent)]
     Ledger(#[from] LedgerError),
-    #[error("broker accepted order {order_id} but final audit persist failed: {source}")]
+    #[error(
+        "guard paused after broker submission for {order_id}, final audit persist failed: {source}"
+    )]
     AuditPersistFailedAfterSubmit {
         order_id: String,
         #[source]
@@ -38,7 +41,7 @@ pub enum EngineError {
     },
     #[error("broker error: {0}")]
     Broker(String),
-    #[error("ledger contains an unreadable order snapshot: {0}")]
+    #[error("invalid ledger state: {0}")]
     CorruptLedger(String),
 }
 
@@ -49,6 +52,11 @@ impl EngineError {
             EngineError::IdempotencyConflict { .. } => "idempotency_conflict",
             EngineError::NotFound(_) => "order_not_found",
             EngineError::NotCancellable { .. } => "order_not_cancellable",
+            EngineError::Ledger(LedgerError::DurabilityUncertain(_))
+            | EngineError::AuditPersistFailedAfterSubmit {
+                source: LedgerError::DurabilityUncertain(_),
+                ..
+            } => "durability_uncertain",
             EngineError::Ledger(_) => "ledger_error",
             EngineError::AuditPersistFailedAfterSubmit { .. } => {
                 "audit_persist_failed_after_broker_submit"
@@ -66,7 +74,39 @@ struct EngineState {
     orders: BTreeMap<String, OrderRecord>,
     /// idempotency key -> order id
     idempotency: BTreeMap<String, String>,
-    next_seq: u64,
+}
+
+impl EngineState {
+    fn index(&mut self, mut record: OrderRecord, kind: AuditKind) {
+        if kind == AuditKind::OrderIntent {
+            record.status = OrderStatus::Uncertain;
+        }
+        self.idempotency
+            .insert(record.idempotency_key.clone(), record.order_id.clone());
+        self.orders.insert(record.order_id.clone(), record);
+    }
+
+    fn has_uncertain(&self) -> bool {
+        self.orders
+            .values()
+            .any(|r| r.status == OrderStatus::Uncertain)
+    }
+
+    fn append(&mut self, mut event: AuditEvent) {
+        event.seq = self.events.len() as u64 + 1;
+        self.events.push(event);
+    }
+
+    // Include the pause in the next successful full snapshot.
+    fn auto_pause(&mut self, at: DateTime<Utc>) {
+        self.append(pause_event(
+            at,
+            true,
+            self.paused,
+            Some("audit outcome uncertain".into()),
+        ));
+        self.paused = true;
+    }
 }
 
 /// Result of order_submit.
@@ -109,13 +149,25 @@ pub struct PortfolioSnapshot {
     pub positions: Vec<Position>,
 }
 
+pub trait Clock: Send + Sync {
+    fn now(&self) -> DateTime<Utc>;
+}
+
+impl<F: Fn() -> DateTime<Utc> + Send + Sync> Clock for F {
+    fn now(&self) -> DateTime<Utc> {
+        self()
+    }
+}
+
+#[derive(Clone)]
 pub struct Engine {
-    config: GuardConfig,
-    calendar: MarketCalendar,
+    config: Arc<GuardConfig>,
+    calendar: Arc<MarketCalendar>,
+    clock: Arc<dyn Clock>,
     ledger: Ledger,
     broker: Arc<dyn BrokerAdapter>,
-    state: Mutex<EngineState>,
-    _lock: File,
+    state: Arc<Mutex<EngineState>>,
+    _lock: Arc<File>,
 }
 
 fn new_order_id() -> String {
@@ -137,45 +189,86 @@ impl Engine {
         let events = ledger.load_async().await?;
         let mut state = EngineState {
             paused: config.paused,
-            next_seq: 1,
             ..EngineState::default()
         };
+        let mut last_seq = BTreeMap::new();
         for event in &events {
-            state.next_seq = state.next_seq.max(event.seq.saturating_add(1));
-            if event.kind == AuditKind::KillSwitchChanged {
-                if let Some(p) = event
-                    .detail
-                    .as_ref()
-                    .and_then(|d| d.get("paused"))
-                    .and_then(Value::as_bool)
-                {
-                    state.paused = p;
+            let expected = match event.kind {
+                AuditKind::KillSwitchChanged => {
+                    state.paused = event
+                        .detail
+                        .as_ref()
+                        .and_then(|d| d.get("paused"))
+                        .and_then(Value::as_bool)
+                        .ok_or_else(|| EngineError::CorruptLedger("missing pause flag".into()))?;
+                    continue;
                 }
+                AuditKind::OrderIntent | AuditKind::OrderWorking => OrderStatus::Submitted,
+                AuditKind::OrderFilled => OrderStatus::Filled,
+                AuditKind::OrderRejected => OrderStatus::Rejected,
+                AuditKind::OrderCancelled => OrderStatus::Cancelled,
+                _ => continue,
+            };
+            let snapshot = event
+                .order
+                .as_ref()
+                .ok_or_else(|| EngineError::CorruptLedger("missing order snapshot".into()))?;
+            let record: OrderRecord = serde_json::from_value(snapshot.clone())
+                .map_err(|e| EngineError::CorruptLedger(e.to_string()))?;
+            if record.status != expected
+                || event.order_id.as_ref() != Some(&record.order_id)
+                || event.idempotency_key.as_ref() != Some(&record.idempotency_key)
+            {
+                return Err(EngineError::CorruptLedger(
+                    "inconsistent order snapshot".into(),
+                ));
             }
-            if let Some(snapshot) = &event.order {
-                let record: OrderRecord = serde_json::from_value(snapshot.clone())
-                    .map_err(|e| EngineError::CorruptLedger(e.to_string()))?;
-                if !record.idempotency_key.is_empty() {
-                    state
-                        .idempotency
-                        .insert(record.idempotency_key.clone(), record.order_id.clone());
-                }
-                state.orders.insert(record.order_id.clone(), record);
-            }
+            last_seq.insert(record.order_id.clone(), event.seq);
+            state.index(record, event.kind);
         }
         state.events = events;
+        state.paused |= state.has_uncertain();
         if let Some(hook) = restore {
-            let orders: Vec<OrderRecord> = state.orders.values().cloned().collect();
-            hook.restore(&orders);
+            let mut orders: Vec<_> = state.orders.values().cloned().collect();
+            orders.sort_by_key(|r| last_seq[&r.order_id]);
+            hook.restore(&orders)
+                .map_err(|e| EngineError::CorruptLedger(e.to_string()))?;
         }
         Ok(Self {
-            config,
-            calendar,
+            config: Arc::new(config),
+            calendar: Arc::new(calendar),
+            clock: Arc::new(Utc::now),
             ledger,
             broker,
-            state: Mutex::new(state),
-            _lock: lock,
+            state: Arc::new(Mutex::new(state)),
+            _lock: Arc::new(lock),
         })
+    }
+
+    /// Override the UTC clock for an explicitly configured simulation.
+    pub fn with_clock(mut self, clock: impl Clock + 'static) -> Self {
+        self.clock = Arc::new(clock);
+        self
+    }
+
+    pub fn now(&self) -> DateTime<Utc> {
+        self.clock.now()
+    }
+
+    /// Once admitted, the entire transaction owns both locks independently
+    /// of the HTTP future, including the interval between intent and outcome.
+    async fn write<T, F>(
+        &self,
+        run: impl FnOnce(Self, OwnedMutexGuard<EngineState>) -> F,
+    ) -> Result<T, EngineError>
+    where
+        T: Send + 'static,
+        F: Future<Output = Result<T, EngineError>> + Send + 'static,
+    {
+        let state = self.state.clone().lock_owned().await;
+        tokio::spawn(run(self.clone(), state))
+            .await
+            .map_err(|e| LedgerError::Join(e.to_string()))?
     }
 
     pub fn config(&self) -> &GuardConfig {
@@ -209,24 +302,53 @@ impl Engine {
 
     fn resolve_price(&self, request: &OrderRequest) -> Option<Decimal> {
         request
-            .pricing_hint()
+            .reference_price
             .or_else(|| self.config.reference_prices.get(&request.symbol).copied())
+            .or_else(|| self.broker.reference_price(&request.symbol))
     }
 
-    /// Persist a candidate event list before mutating in-memory `state.events`,
-    /// guaranteeing memory and disk never diverge on I/O failure.
     async fn persist_event(
         &self,
         state: &mut EngineState,
-        mut event: AuditEvent,
+        event: AuditEvent,
     ) -> Result<(), LedgerError> {
-        event.seq = state.next_seq;
-        let mut candidate = state.events.clone();
-        candidate.push(event);
-        self.ledger.save(candidate.clone()).await?;
-        state.events = candidate;
-        state.next_seq = state.next_seq.saturating_add(1);
-        Ok(())
+        let at = event.at;
+        state.append(event);
+        let result = self.ledger.save(state.events.clone()).await;
+        match &result {
+            Ok(()) => {}
+            Err(LedgerError::DurabilityUncertain(_)) => state.auto_pause(at),
+            Err(_) => {
+                state.events.pop();
+            }
+        }
+        result
+    }
+
+    async fn persist_order(
+        &self,
+        state: &mut EngineState,
+        record: &OrderRecord,
+        kind: AuditKind,
+        label: &str,
+    ) -> Result<(), LedgerError> {
+        let at = record.updated_at;
+        let after_broker = state.orders.contains_key(&record.order_id);
+        let event = order_event(at, kind, record, label);
+        let result = self.persist_event(state, event).await;
+        // A completed broker action cannot be rolled back. Keep its event
+        // for the next save even if this rename never took effect.
+        if let Err(e) = &result {
+            if !matches!(e, LedgerError::DurabilityUncertain(_)) {
+                if !after_broker {
+                    return result;
+                }
+                state.append(order_event(at, kind, record, label));
+                state.auto_pause(at);
+            }
+        }
+        state.index(record.clone(), kind);
+        result
     }
 
     pub async fn status(&self, at: DateTime<Utc>) -> GuardStatus {
@@ -268,56 +390,58 @@ impl Engine {
         request: OrderRequest,
         at: DateTime<Utc>,
     ) -> Result<ValidateResult, EngineError> {
-        let request = request.normalized();
-        let mut state = self.state.lock().await;
-        let day = guard::trading_day(request.market, at);
-        let usage = Self::usage_for(&state, request.market, &day);
-        let price = self.resolve_price(&request);
-        let decision = guard::evaluate(
-            &self.config,
-            state.paused,
-            &self.calendar,
-            &usage,
-            &request,
-            price,
-            at,
-        );
-        let event = AuditEvent {
-            seq: 0,
-            at,
-            kind: AuditKind::ValidationEvaluated,
-            order_id: None,
-            idempotency_key: request.idempotency_key.clone(),
-            request_hash: request.payload_hash(),
-            decision: if decision.allowed {
-                "allowed"
-            } else {
-                "rejected"
-            }
-            .to_string(),
-            reasons: decision.reasons.iter().map(|r| r.code.clone()).collect(),
-            order: None,
-            detail: None,
-        };
-        self.persist_event(&mut state, event).await?;
-        Ok(ValidateResult {
-            dry_run: true,
-            decision,
+        self.write(move |engine, mut state| async move {
+            let request = request.normalized();
+            let day = guard::trading_day(request.market, at);
+            let usage = Self::usage_for(&state, request.market, &day);
+            let price = engine.resolve_price(&request);
+            let decision = guard::evaluate(
+                &engine.config,
+                state.paused,
+                &engine.calendar,
+                &usage,
+                &request,
+                price,
+                at,
+            );
+            let event = AuditEvent {
+                seq: 0,
+                at,
+                kind: AuditKind::ValidationEvaluated,
+                order_id: None,
+                idempotency_key: request.idempotency_key.clone(),
+                request_hash: request.payload_hash(),
+                decision: if decision.allowed {
+                    "allowed"
+                } else {
+                    "rejected"
+                }
+                .to_string(),
+                reasons: decision.reasons.iter().map(|r| r.code.clone()).collect(),
+                order: None,
+                detail: None,
+            };
+            engine.persist_event(&mut state, event).await?;
+            Ok(ValidateResult {
+                dry_run: true,
+                decision,
+            })
         })
+        .await
     }
 
-    /// Idempotent paper submission with two-stage audit persistence:
-    /// 1. Persist `OrderSubmitted` intent before calling the broker (if this fails,
-    ///    the broker is never called and in-memory state is untouched).
-    /// 2. Call the broker adapter.
-    /// 3. Persist the final broker outcome (`Filled` or `Rejected`). If step 3 fails,
-    ///    in-memory state and idempotency index retain the broker outcome to prevent
-    ///    duplicate submission and the caller receives `AuditPersistFailedAfterSubmit`.
-    pub async fn submit(
+    /// The server clock is sampled under the write lock, after queueing.
+    pub async fn submit(&self, request: OrderRequest) -> Result<SubmitResult, EngineError> {
+        self.write(move |engine, state| async move { engine.submit_locked(state, request).await })
+            .await
+    }
+
+    async fn submit_locked(
         &self,
+        mut state: OwnedMutexGuard<EngineState>,
         request: OrderRequest,
-        at: DateTime<Utc>,
     ) -> Result<SubmitResult, EngineError> {
+        let at = self.now();
         let request = request.normalized();
         let Some(key) = request.idempotency_key.clone() else {
             return Err(EngineError::InvalidRequest {
@@ -341,7 +465,6 @@ impl Engine {
             });
         }
         let hash = request.payload_hash();
-        let mut state = self.state.lock().await;
 
         if let Some(existing_id) = state.idempotency.get(&key).cloned() {
             let existing = state
@@ -418,15 +541,8 @@ impl Engine {
             record
                 .transition(OrderStatus::Rejected, at, "guard rejected")
                 .map_err(|e| EngineError::Broker(e.to_string()))?;
-            self.persist_event(
-                &mut state,
-                order_event(at, AuditKind::OrderRejected, &record, "rejected"),
-            )
-            .await?;
-            state
-                .idempotency
-                .insert(key.clone(), record.order_id.clone());
-            state.orders.insert(record.order_id.clone(), record.clone());
+            self.persist_order(&mut state, &record, AuditKind::OrderRejected, "rejected")
+                .await?;
             return Ok(SubmitResult {
                 replayed: false,
                 order: record,
@@ -441,38 +557,17 @@ impl Engine {
             .transition(OrderStatus::Submitted, at, "sent to paper broker")
             .map_err(|e| EngineError::Broker(e.to_string()))?;
 
-        // Stage 1: durably record intent before touching the broker. If this fails,
-        // the broker is never called and in-memory state remains clean.
-        self.persist_event(
-            &mut state,
-            order_event(at, AuditKind::OrderSubmitted, &record, "submitted"),
-        )
-        .await?;
-        state
-            .idempotency
-            .insert(key.clone(), record.order_id.clone());
-        state.orders.insert(record.order_id.clone(), record.clone());
-
-        // Stage 2: call broker adapter. Marketability uses the market reference
-        // price, not the limit price.
-        let market_reference = request
-            .reference_price
-            .or_else(|| self.config.reference_prices.get(&request.symbol).copied());
-        let broker_order = BrokerOrder::from_record(&record, market_reference);
-        let outcome = self
-            .broker
-            .submit_order(&broker_order)
-            .await
-            .map_err(|e| EngineError::Broker(e.to_string()))?;
+        // Pin the same reference used for the guard, including limit-only orders.
+        self.persist_order(&mut state, &record, AuditKind::OrderIntent, "intent")
+            .await?;
+        let broker_order = BrokerOrder::from_record(&record, price.or(request.limit_price));
+        let outcome = self.broker.submit_order(&broker_order).await.map_err(|e| {
+            state.auto_pause(at);
+            EngineError::Broker(e.to_string())
+        })?;
 
         let final_kind = match outcome {
-            SubmitOutcome::Working => {
-                // Stage 1 already persisted the Submitted state durably.
-                return Ok(SubmitResult {
-                    replayed: false,
-                    order: record,
-                });
-            }
+            SubmitOutcome::Working => AuditKind::OrderWorking,
             SubmitOutcome::Filled { price, quantity } => {
                 record.fill_price = Some(price);
                 record.filled_quantity = Some(quantity);
@@ -491,15 +586,13 @@ impl Engine {
             }
         };
 
-        // Keep in-memory state aligned with the broker outcome even if Stage 3
-        // persistence fails, so an immediate retry never double-submits.
-        state.orders.insert(record.order_id.clone(), record.clone());
-        let decision_label = record.status.as_str().to_string();
+        let label = if final_kind == AuditKind::OrderWorking {
+            "working"
+        } else {
+            record.status.as_str()
+        };
         if let Err(source) = self
-            .persist_event(
-                &mut state,
-                order_event(at, final_kind, &record, &decision_label),
-            )
+            .persist_order(&mut state, &record, final_kind, label)
             .await
         {
             return Err(EngineError::AuditPersistFailedAfterSubmit {
@@ -520,71 +613,74 @@ impl Engine {
         idempotency_key: Option<&str>,
         at: DateTime<Utc>,
     ) -> Result<OrderRecord, EngineError> {
-        let mut state = self.state.lock().await;
-        let id = match (order_id, idempotency_key) {
-            (Some(id), _) if !id.trim().is_empty() => id.trim().to_string(),
-            (_, Some(k)) if !k.trim().is_empty() => state
-                .idempotency
-                .get(k.trim())
+        let order_id = order_id.map(str::to_owned);
+        let idempotency_key = idempotency_key.map(str::to_owned);
+        self.write(move |engine, mut state| async move {
+            let id = match (order_id.as_deref(), idempotency_key.as_deref()) {
+                (Some(id), _) if !id.trim().is_empty() => id.trim().to_string(),
+                (_, Some(k)) if !k.trim().is_empty() => state
+                    .idempotency
+                    .get(k.trim())
+                    .cloned()
+                    .ok_or_else(|| EngineError::NotFound(k.trim().to_string()))?,
+                _ => {
+                    return Err(EngineError::InvalidRequest {
+                        code: "missing_order_reference",
+                        message: "order_cancel requires order_id or idempotency_key".into(),
+                    })
+                }
+            };
+            let mut record = state
+                .orders
+                .get(&id)
                 .cloned()
-                .ok_or_else(|| EngineError::NotFound(k.trim().to_string()))?,
-            _ => {
-                return Err(EngineError::InvalidRequest {
-                    code: "missing_order_reference",
-                    message: "order_cancel requires order_id or idempotency_key".into(),
-                })
+                .ok_or_else(|| EngineError::NotFound(id.clone()))?;
+
+            if record.status != OrderStatus::Submitted {
+                let status = record.status.as_str().to_string();
+                engine
+                    .persist_event(
+                        &mut state,
+                        AuditEvent {
+                            seq: 0,
+                            at,
+                            kind: AuditKind::CancelRejected,
+                            order_id: Some(record.order_id.clone()),
+                            idempotency_key: Some(record.idempotency_key.clone()),
+                            request_hash: record.request_hash.clone(),
+                            decision: "cancel_rejected".into(),
+                            reasons: vec![format!("illegal transition {status} -> cancelled")],
+                            order: None,
+                            detail: None,
+                        },
+                    )
+                    .await?;
+                return Err(EngineError::NotCancellable {
+                    order_id: record.order_id.clone(),
+                    status,
+                });
             }
-        };
-        let mut record = state
-            .orders
-            .get(&id)
-            .cloned()
-            .ok_or_else(|| EngineError::NotFound(id.clone()))?;
 
-        if record.status != OrderStatus::Submitted {
-            let status = record.status.as_str().to_string();
-            self.persist_event(
-                &mut state,
-                AuditEvent {
-                    seq: 0,
-                    at,
-                    kind: AuditKind::CancelRejected,
-                    order_id: Some(record.order_id.clone()),
-                    idempotency_key: Some(record.idempotency_key.clone()),
-                    request_hash: record.request_hash.clone(),
-                    decision: "cancel_rejected".into(),
-                    reasons: vec![format!("illegal transition {status} -> cancelled")],
-                    order: None,
-                    detail: None,
-                },
-            )
-            .await?;
-            return Err(EngineError::NotCancellable {
-                order_id: record.order_id.clone(),
-                status,
-            });
-        }
-
-        if !record.dry_run {
-            self.broker
-                .cancel_order(&record.order_id)
-                .await
-                .map_err(|e| EngineError::Broker(e.to_string()))?;
-        }
-        record
-            .transition(OrderStatus::Cancelled, at, "cancelled by client")
-            .map_err(|e| EngineError::NotCancellable {
-                order_id: record.order_id.clone(),
-                status: e.from.to_string(),
-            })?;
-        record.counted = false;
-        self.persist_event(
-            &mut state,
-            order_event(at, AuditKind::OrderCancelled, &record, "cancelled"),
-        )
-        .await?;
-        state.orders.insert(record.order_id.clone(), record.clone());
-        Ok(record)
+            if !record.dry_run {
+                engine
+                    .broker
+                    .cancel_order(&record.order_id)
+                    .await
+                    .map_err(|e| EngineError::Broker(e.to_string()))?;
+            }
+            record
+                .transition(OrderStatus::Cancelled, at, "cancelled by client")
+                .map_err(|e| EngineError::NotCancellable {
+                    order_id: record.order_id.clone(),
+                    status: e.from.to_string(),
+                })?;
+            record.counted = false;
+            engine
+                .persist_order(&mut state, &record, AuditKind::OrderCancelled, "cancelled")
+                .await?;
+            Ok(record)
+        })
+        .await
     }
 
     pub async fn history(&self, limit: usize) -> Vec<OrderRecord> {
@@ -607,6 +703,7 @@ impl Engine {
     }
 
     pub async fn portfolio(&self) -> Result<PortfolioSnapshot, EngineError> {
+        let _state = self.state.lock().await;
         let cash = self
             .broker
             .get_cash_balance()
@@ -625,46 +722,55 @@ impl Engine {
         })
     }
 
-    /// Toggle or set the global kill switch. The change is persisted before
-    /// updating in-memory state.
     pub async fn set_paused(
         &self,
-        paused: Option<bool>,
+        next: bool,
         reason: Option<String>,
-        at: DateTime<Utc>,
     ) -> Result<bool, EngineError> {
-        let mut state = self.state.lock().await;
-        let next = paused.unwrap_or(!state.paused);
-        let previous = state.paused;
-        self.persist_event(
-            &mut state,
-            AuditEvent {
-                seq: 0,
-                at,
-                kind: AuditKind::KillSwitchChanged,
-                order_id: None,
-                idempotency_key: None,
-                request_hash: sha256_hex(format!("kill_switch:{next}").as_bytes()),
-                decision: if next { "paused" } else { "resumed" }.into(),
-                reasons: reason.into_iter().collect(),
-                order: None,
-                detail: Some(json!({"paused": next, "previous": previous})),
-            },
-        )
-        .await?;
-        state.paused = next;
-        Ok(next)
+        self.write(move |engine, mut state| async move {
+            if !next && state.has_uncertain() {
+                return Err(EngineError::InvalidRequest {
+                    code: "uncertain_order",
+                    message: "reconcile unresolved intents before resuming".into(),
+                });
+            }
+            let event = pause_event(engine.now(), next, state.paused, reason);
+            engine.persist_event(&mut state, event).await?;
+            state.paused = next;
+            Ok(next)
+        })
+        .await
+    }
+}
+
+fn pause_event(
+    at: DateTime<Utc>,
+    next: bool,
+    previous: bool,
+    reason: Option<String>,
+) -> AuditEvent {
+    AuditEvent {
+        seq: 0,
+        at,
+        kind: AuditKind::KillSwitchChanged,
+        order_id: None,
+        idempotency_key: None,
+        request_hash: sha256_hex(format!("kill_switch:{next}").as_bytes()),
+        decision: if next { "paused" } else { "resumed" }.into(),
+        reasons: reason.into_iter().collect(),
+        order: None,
+        detail: Some(json!({"paused": next, "previous": previous})),
     }
 }
 
 /// Hook used to rebuild broker state from recovered orders.
 pub trait RestoreHook: Send + Sync {
-    fn restore(&self, orders: &[OrderRecord]);
+    fn restore(&self, orders: &[OrderRecord]) -> Result<(), BrokerError>;
 }
 
 impl RestoreHook for crate::broker::PaperBrokerAdapter {
-    fn restore(&self, orders: &[OrderRecord]) {
-        self.restore_from_orders(orders);
+    fn restore(&self, orders: &[OrderRecord]) -> Result<(), BrokerError> {
+        self.restore_from_orders(orders)
     }
 }
 
@@ -685,5 +791,155 @@ fn order_event(
         reasons: record.reasons.iter().map(|r| r.code.clone()).collect(),
         order: serde_json::to_value(record).ok(),
         detail: None,
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::broker::PaperBrokerAdapter;
+    use std::sync::{atomic::Ordering, Barrier};
+
+    async fn open(ledger: &Ledger) -> Engine {
+        let cfg = GuardConfig::default();
+        let paper = Arc::new(PaperBrokerAdapter::new(cfg.paper_starting_cash, false));
+        Engine::open(
+            cfg,
+            MarketCalendar::new(),
+            ledger.clone(),
+            paper.clone(),
+            Some(paper.as_ref()),
+        )
+        .await
+        .unwrap()
+        .with_clock(|| "2026-06-02T15:00:00Z".parse().unwrap())
+    }
+
+    fn request() -> OrderRequest {
+        serde_json::from_value(json!({
+            "idempotency_key": "test", "symbol": "ABC", "quantity": "2",
+            "side": "buy", "reference_price": "25"
+        }))
+        .unwrap()
+    }
+
+    #[tokio::test]
+    async fn cancelled_request_keeps_both_locks_until_outcome_is_saved() {
+        let dir = tempfile::tempdir().unwrap();
+        let ledger = Ledger::new(dir.path(), "audit-ledger.json");
+        let engine = open(&ledger).await;
+        let state = engine.state.clone();
+        let entered = Arc::new(Barrier::new(2));
+        let release = Arc::new(Barrier::new(2));
+        *ledger.faults.barriers.lock().unwrap() = Some((entered.clone(), release.clone()));
+        let request_task = tokio::spawn(async move { engine.submit(request()).await });
+        tokio::task::spawn_blocking(move || entered.wait())
+            .await
+            .unwrap();
+        request_task.abort();
+        let cancelled = request_task.await.unwrap_err().is_cancelled();
+        let serialized = state.try_lock().is_err();
+        let locked = matches!(ledger.acquire_lock(), Err(LedgerError::Locked(_)));
+        release.wait();
+        let state = state.lock().await;
+        assert!(cancelled && serialized && locked);
+        let saved = ledger.load().unwrap();
+        assert_eq!(saved, state.events);
+        assert_eq!(saved[0].kind, AuditKind::OrderIntent);
+        assert_eq!(saved[1].kind, AuditKind::OrderFilled);
+    }
+
+    #[tokio::test]
+    async fn directory_sync_failure_retains_renamed_snapshot_and_pauses() {
+        let dir = tempfile::tempdir().unwrap();
+        let ledger = Ledger::new(dir.path(), "audit-ledger.json");
+        let engine = open(&ledger).await;
+        ledger.faults.fail_sync.store(1, Ordering::SeqCst);
+        let err = engine.submit(request()).await.unwrap_err();
+        assert_eq!(err.code(), "durability_uncertain");
+        assert_eq!(ledger.load().unwrap()[0].kind, AuditKind::OrderIntent);
+        let status = engine.status(engine.now()).await;
+        assert!(status.paused);
+        assert_eq!(status.usage.orders, 1);
+        let retry = engine.submit(request()).await.unwrap();
+        assert!(retry.replayed);
+        assert_eq!(retry.order.status, OrderStatus::Uncertain);
+        assert!(engine.portfolio().await.unwrap().positions.is_empty());
+        assert_eq!(ledger.load().unwrap()[0].kind, AuditKind::OrderIntent);
+    }
+
+    #[tokio::test]
+    async fn stage3_sync_failure_keeps_the_committed_fill() {
+        let dir = tempfile::tempdir().unwrap();
+        let ledger = Ledger::new(dir.path(), "audit-ledger.json");
+        let engine = open(&ledger).await;
+        ledger.faults.fail_sync.store(2, Ordering::SeqCst);
+        let err = engine.submit(request()).await.unwrap_err();
+        assert_eq!(err.code(), "durability_uncertain");
+        assert!(engine.status(engine.now()).await.paused);
+        let order = engine.history(1).await.pop().unwrap();
+        assert_eq!(order.status, OrderStatus::Filled);
+        let saved = ledger.load().unwrap();
+        assert_eq!(saved.len(), 2);
+        assert_eq!(saved[1].order, Some(json!(order)));
+        drop(engine);
+        let recovered = open(&ledger).await;
+        assert_eq!(
+            recovered.portfolio().await.unwrap().cash,
+            Decimal::from(99_950)
+        );
+        assert!(recovered.submit(request()).await.unwrap().replayed);
+    }
+
+    #[tokio::test]
+    async fn stage3_failure_retains_fill_and_recovers_unresolved_intent_safely() {
+        let dir = tempfile::tempdir().unwrap();
+        let ledger = Ledger::new(dir.path(), "audit-ledger.json");
+        let engine = open(&ledger).await;
+        ledger.faults.fail_before_rename.store(2, Ordering::SeqCst);
+        let err = engine.submit(request()).await.unwrap_err();
+        assert_eq!(err.code(), "audit_persist_failed_after_broker_submit");
+        assert!(engine.status(engine.now()).await.paused);
+        let order = engine.history(1).await.pop().unwrap();
+        assert_eq!(order.status, OrderStatus::Filled);
+        assert_eq!(
+            engine.portfolio().await.unwrap().cash,
+            Decimal::from(99_950)
+        );
+        let intent = ledger.load().unwrap();
+        ledger.faults.fail_before_rename.store(0, Ordering::SeqCst);
+        assert_eq!(intent.len(), 1);
+
+        // A successful retry flushes the retained outcome and pause, without another fill.
+        let retry = engine.submit(request()).await.unwrap();
+        assert!(retry.replayed);
+        assert_eq!(retry.order, order);
+        assert_eq!(
+            engine.portfolio().await.unwrap().cash,
+            Decimal::from(99_950)
+        );
+        drop(engine);
+        let recovered = open(&ledger).await;
+        assert!(recovered.status(recovered.now()).await.paused);
+        assert_eq!(
+            recovered.portfolio().await.unwrap().cash,
+            Decimal::from(99_950)
+        );
+        drop(recovered);
+
+        // Simulate restart before any subsequent write could flush the outcome.
+        ledger.save_blocking(&intent).unwrap();
+        let recovered = open(&ledger).await;
+        assert!(recovered.status(recovered.now()).await.paused);
+        let retry = recovered.submit(request()).await.unwrap();
+        assert!(retry.replayed);
+        assert_eq!(retry.order.status, OrderStatus::Uncertain);
+        assert_eq!(retry.order.order_id, order.order_id);
+        assert!(recovered.portfolio().await.unwrap().positions.is_empty());
+        assert!(recovered
+            .cancel(None, Some("test"), recovered.now())
+            .await
+            .is_err());
+        assert!(recovered.set_paused(false, None).await.is_err());
     }
 }

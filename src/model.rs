@@ -51,6 +51,8 @@ pub enum OrderStatus {
     PendingValidation,
     Approved,
     Submitted,
+    /// Intent recorded without a confirmed outcome.
+    Uncertain,
     Filled,
     Rejected,
     Cancelled,
@@ -62,6 +64,7 @@ impl OrderStatus {
             OrderStatus::PendingValidation => "pending_validation",
             OrderStatus::Approved => "approved",
             OrderStatus::Submitted => "submitted",
+            OrderStatus::Uncertain => "uncertain",
             OrderStatus::Filled => "filled",
             OrderStatus::Rejected => "rejected",
             OrderStatus::Cancelled => "cancelled",
@@ -72,7 +75,10 @@ impl OrderStatus {
     pub fn is_terminal(self) -> bool {
         matches!(
             self,
-            OrderStatus::Filled | OrderStatus::Rejected | OrderStatus::Cancelled
+            OrderStatus::Filled
+                | OrderStatus::Rejected
+                | OrderStatus::Cancelled
+                | OrderStatus::Uncertain
         )
     }
 
@@ -152,15 +158,6 @@ impl OrderRequest {
         out
     }
 
-    /// Price used for notional estimation: the limit price for limit orders,
-    /// otherwise the reference price.
-    pub fn pricing_hint(&self) -> Option<Decimal> {
-        match self.order_type {
-            OrderType::Limit => self.limit_price.or(self.reference_price),
-            OrderType::Market => self.reference_price,
-        }
-    }
-
     /// SHA-256 over the canonical payload (idempotency key excluded).
     pub fn payload_hash(&self) -> String {
         let canonical = serde_json::json!({
@@ -205,7 +202,7 @@ pub struct OrderRecord {
     pub request: OrderRequest,
     pub status: OrderStatus,
     pub notional: Decimal,
-    /// Trading day (UTC) the order's notional is counted against.
+    /// Market-local trading day the order's notional is counted against.
     pub trading_day: String,
     /// Notional and count are currently reserved against daily limits.
     pub counted: bool,
@@ -289,10 +286,11 @@ mod tests {
         Decimal::from_str(s).unwrap()
     }
 
-    const ALL: [OrderStatus; 6] = [
+    const ALL: [OrderStatus; 7] = [
         OrderStatus::PendingValidation,
         OrderStatus::Approved,
         OrderStatus::Submitted,
+        OrderStatus::Uncertain,
         OrderStatus::Filled,
         OrderStatus::Rejected,
         OrderStatus::Cancelled,

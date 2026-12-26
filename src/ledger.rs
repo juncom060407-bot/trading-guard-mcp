@@ -22,7 +22,10 @@ pub const LOCK_FILE: &str = ".ledger.lock";
 pub enum AuditKind {
     ValidationEvaluated,
     OrderRejected,
-    OrderSubmitted,
+    // Older submitted snapshots did not confirm broker acceptance.
+    #[serde(alias = "order_submitted")]
+    OrderIntent,
+    OrderWorking,
     OrderFilled,
     OrderCancelled,
     CancelRejected,
@@ -69,6 +72,10 @@ struct LedgerFileRef<'a> {
 pub enum LedgerError {
     #[error("ledger I/O error: {0}")]
     Io(#[from] std::io::Error),
+    #[error("ledger renamed but directory sync failed, durability uncertain: {0}")]
+    DurabilityUncertain(#[source] std::io::Error),
+    #[error("invalid ledger sequence")]
+    InvalidSequence,
     #[error("ledger JSON error: {0}")]
     Json(#[from] serde_json::Error),
     #[error("unsupported ledger version {0}")]
@@ -84,13 +91,33 @@ pub enum LedgerError {
 pub struct Ledger {
     dir: PathBuf,
     path: PathBuf,
+    #[cfg(test)]
+    pub(crate) faults: std::sync::Arc<TestFaults>,
+}
+
+#[cfg(test)]
+#[derive(Debug, Default)]
+pub(crate) struct TestFaults {
+    pub fail_before_rename: std::sync::atomic::AtomicU64,
+    pub fail_sync: std::sync::atomic::AtomicU64,
+    pub barriers: std::sync::Mutex<
+        Option<(
+            std::sync::Arc<std::sync::Barrier>,
+            std::sync::Arc<std::sync::Barrier>,
+        )>,
+    >,
 }
 
 impl Ledger {
     pub fn new(dir: impl Into<PathBuf>, file_name: &str) -> Self {
         let dir = dir.into();
         let path = dir.join(file_name);
-        Self { dir, path }
+        Self {
+            dir,
+            path,
+            #[cfg(test)]
+            faults: Default::default(),
+        }
     }
 
     pub fn path(&self) -> &Path {
@@ -141,16 +168,23 @@ impl Ledger {
 
     /// Load events. A missing ledger yields an empty list.
     pub fn load(&self) -> Result<Vec<AuditEvent>, LedgerError> {
-        if !self.path.exists() {
-            return Ok(Vec::new());
-        }
-        let bytes = fs::read(&self.path)?;
-        if bytes.iter().all(u8::is_ascii_whitespace) {
-            return Ok(Vec::new());
-        }
-        let file: LedgerFile = serde_json::from_slice(&bytes)?;
+        let bytes = match fs::read(&self.path) {
+            Ok(bytes) => bytes,
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(Vec::new()),
+            Err(e) => return Err(e.into()),
+        };
+        let mut file: LedgerFile = serde_json::from_slice(&bytes)?;
         if file.version != LEDGER_VERSION {
             return Err(LedgerError::Version(file.version));
+        }
+        file.events.sort_by_key(|event| event.seq);
+        if file
+            .events
+            .iter()
+            .enumerate()
+            .any(|(i, event)| event.seq != i as u64 + 1)
+        {
+            return Err(LedgerError::InvalidSequence);
         }
         Ok(file.events)
     }
@@ -180,8 +214,34 @@ impl Ledger {
                 writer.get_ref().sync_all().map_err(LedgerError::Io)?;
             }
             set_private_file(&tmp)?;
+            #[cfg(test)]
+            {
+                if let Some((entered, release)) = self.faults.barriers.lock().unwrap().take() {
+                    entered.wait();
+                    release.wait();
+                }
+                let fail = self
+                    .faults
+                    .fail_before_rename
+                    .load(std::sync::atomic::Ordering::SeqCst);
+                if fail != 0 && fail == events.len() as u64 {
+                    return Err(std::io::Error::other("injected rename failure").into());
+                }
+            }
             fs::rename(&tmp, &self.path)?;
-            fsync_dir(&self.dir)?;
+            #[cfg(test)]
+            if !events.is_empty()
+                && self
+                    .faults
+                    .fail_sync
+                    .load(std::sync::atomic::Ordering::SeqCst)
+                    == events.len() as u64
+            {
+                return Err(LedgerError::DurabilityUncertain(std::io::Error::other(
+                    "injected sync failure",
+                )));
+            }
+            fsync_dir(&self.dir).map_err(LedgerError::DurabilityUncertain)?;
             Ok(())
         })();
         if result.is_err() {
@@ -249,13 +309,13 @@ fn set_private_file(_path: &Path) -> Result<(), LedgerError> {
 }
 
 #[cfg(unix)]
-fn fsync_dir(dir: &Path) -> Result<(), LedgerError> {
+fn fsync_dir(dir: &Path) -> std::io::Result<()> {
     File::open(dir)?.sync_all()?;
     Ok(())
 }
 
 #[cfg(not(unix))]
-fn fsync_dir(_dir: &Path) -> Result<(), LedgerError> {
+fn fsync_dir(_dir: &Path) -> std::io::Result<()> {
     Ok(())
 }
 
@@ -310,6 +370,16 @@ mod tests {
         let dmode = fs::metadata(&data).unwrap().permissions().mode() & 0o777;
         assert_eq!(fmode, 0o600);
         assert_eq!(dmode, 0o700);
+    }
+
+    #[test]
+    fn empty_and_whitespace_ledgers_fail_closed() {
+        let dir = tempfile::tempdir().unwrap();
+        let ledger = Ledger::new(dir.path(), "audit-ledger.json");
+        for contents in ["", "  \n\t"] {
+            fs::write(ledger.path(), contents).unwrap();
+            assert!(matches!(ledger.load(), Err(LedgerError::Json(_))));
+        }
     }
 
     #[test]

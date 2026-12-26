@@ -29,3 +29,5 @@ jobs:
         run: |
           ./target/release/trading-guard-mcp --version
           ./target/release/trading-guard-mcp --dry-run --data-dir "$RUNNER_TEMP/trading-guard-data"
+      - name: Paper trading demo
+        run: ./scripts/demo.sh
