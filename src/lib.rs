@@ -1,3 +1,5 @@
+#![forbid(unsafe_code)]
+
 //! trading-guard-mcp: generic pre-trade guard and paper-execution MCP runtime.
 //!
 //! The crate deliberately contains no trading strategy logic and no connector

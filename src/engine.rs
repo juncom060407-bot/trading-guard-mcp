@@ -2,6 +2,7 @@
 //! ledger and broker adapter together.
 
 use std::collections::BTreeMap;
+use std::fs::File;
 use std::sync::Arc;
 
 use chrono::{DateTime, Utc};
@@ -29,6 +30,12 @@ pub enum EngineError {
     NotCancellable { order_id: String, status: String },
     #[error(transparent)]
     Ledger(#[from] LedgerError),
+    #[error("broker accepted order {order_id} but final audit persist failed: {source}")]
+    AuditPersistFailedAfterSubmit {
+        order_id: String,
+        #[source]
+        source: LedgerError,
+    },
     #[error("broker error: {0}")]
     Broker(String),
     #[error("ledger contains an unreadable order snapshot: {0}")]
@@ -43,6 +50,9 @@ impl EngineError {
             EngineError::NotFound(_) => "order_not_found",
             EngineError::NotCancellable { .. } => "order_not_cancellable",
             EngineError::Ledger(_) => "ledger_error",
+            EngineError::AuditPersistFailedAfterSubmit { .. } => {
+                "audit_persist_failed_after_broker_submit"
+            }
             EngineError::Broker(_) => "broker_error",
             EngineError::CorruptLedger(_) => "corrupt_ledger",
         }
@@ -85,6 +95,7 @@ pub struct GuardStatus {
     pub allowed_symbols: Vec<String>,
     pub blocked_symbols: Vec<String>,
     pub usage: DailyUsage,
+    pub usage_by_market: BTreeMap<String, DailyUsage>,
     pub remaining_daily_notional: Decimal,
     pub order_count: usize,
     pub audit_events: u64,
@@ -104,6 +115,7 @@ pub struct Engine {
     ledger: Ledger,
     broker: Arc<dyn BrokerAdapter>,
     state: Mutex<EngineState>,
+    _lock: File,
 }
 
 fn new_order_id() -> String {
@@ -111,7 +123,8 @@ fn new_order_id() -> String {
 }
 
 impl Engine {
-    /// Build an engine and recover state from the ledger.
+    /// Build an engine, acquire an exclusive process lock on the ledger directory,
+    /// and recover state from the ledger.
     pub async fn open(
         config: GuardConfig,
         calendar: MarketCalendar,
@@ -120,6 +133,7 @@ impl Engine {
         restore: Option<&dyn RestoreHook>,
     ) -> Result<Self, EngineError> {
         ledger.prepare_dir()?;
+        let lock = ledger.acquire_lock()?;
         let events = ledger.load_async().await?;
         let mut state = EngineState {
             paused: config.paused,
@@ -127,7 +141,7 @@ impl Engine {
             ..EngineState::default()
         };
         for event in &events {
-            state.next_seq = state.next_seq.max(event.seq + 1);
+            state.next_seq = state.next_seq.max(event.seq.saturating_add(1));
             if event.kind == AuditKind::KillSwitchChanged {
                 if let Some(p) = event
                     .detail
@@ -160,6 +174,7 @@ impl Engine {
             ledger,
             broker,
             state: Mutex::new(state),
+            _lock: lock,
         })
     }
 
@@ -171,16 +186,22 @@ impl Engine {
         &self.calendar
     }
 
-    fn usage_for(state: &EngineState, day: &str) -> DailyUsage {
+    /// Per-market daily usage computed in that market's local calendar day so
+    /// US (USD) and KR (KRW) notionals are never mixed and session boundaries
+    /// match local exchange dates. Includes in-flight/submitted orders (fail-closed).
+    fn usage_for(state: &EngineState, market: Market, day: &str) -> DailyUsage {
         let mut usage = DailyUsage {
             trading_day: day.to_string(),
             notional: Decimal::ZERO,
             orders: 0,
         };
         for order in state.orders.values() {
-            if order.counted && order.trading_day == day {
-                usage.notional += order.notional;
-                usage.orders += 1;
+            if order.counted && order.request.market == market && order.trading_day == day {
+                usage.notional = usage
+                    .notional
+                    .checked_add(order.notional)
+                    .unwrap_or(Decimal::MAX);
+                usage.orders = usage.orders.saturating_add(1);
             }
         }
         usage
@@ -192,14 +213,31 @@ impl Engine {
             .or_else(|| self.config.reference_prices.get(&request.symbol).copied())
     }
 
-    async fn persist(&self, state: &EngineState) -> Result<(), EngineError> {
-        self.ledger.save(state.events.clone()).await?;
+    /// Persist a candidate event list before mutating in-memory `state.events`,
+    /// guaranteeing memory and disk never diverge on I/O failure.
+    async fn persist_event(
+        &self,
+        state: &mut EngineState,
+        mut event: AuditEvent,
+    ) -> Result<(), LedgerError> {
+        event.seq = state.next_seq;
+        let mut candidate = state.events.clone();
+        candidate.push(event);
+        self.ledger.save(candidate.clone()).await?;
+        state.events = candidate;
+        state.next_seq = state.next_seq.saturating_add(1);
         Ok(())
     }
 
     pub async fn status(&self, at: DateTime<Utc>) -> GuardStatus {
         let state = self.state.lock().await;
-        let usage = Self::usage_for(&state, &guard::trading_day(at));
+        let us_day = guard::trading_day(Market::Us, at);
+        let kr_day = guard::trading_day(Market::Kr, at);
+        let us_usage = Self::usage_for(&state, Market::Us, &us_day);
+        let kr_usage = Self::usage_for(&state, Market::Kr, &kr_day);
+        let mut usage_by_market = BTreeMap::new();
+        usage_by_market.insert("US".to_string(), us_usage.clone());
+        usage_by_market.insert("KR".to_string(), kr_usage);
         GuardStatus {
             paused: state.paused,
             dry_run: self.config.dry_run,
@@ -210,9 +248,10 @@ impl Engine {
             max_daily_orders: self.config.max_daily_orders,
             allowed_symbols: self.config.allowed_symbols.clone(),
             blocked_symbols: self.config.blocked_symbols.clone(),
-            remaining_daily_notional: (self.config.max_daily_notional - usage.notional)
+            remaining_daily_notional: (self.config.max_daily_notional - us_usage.notional)
                 .max(Decimal::ZERO),
-            usage,
+            usage: us_usage,
+            usage_by_market,
             order_count: state.orders.len(),
             audit_events: state.events.len() as u64,
         }
@@ -231,8 +270,8 @@ impl Engine {
     ) -> Result<ValidateResult, EngineError> {
         let request = request.normalized();
         let mut state = self.state.lock().await;
-        let day = guard::trading_day(at);
-        let usage = Self::usage_for(&state, &day);
+        let day = guard::trading_day(request.market, at);
+        let usage = Self::usage_for(&state, request.market, &day);
         let price = self.resolve_price(&request);
         let decision = guard::evaluate(
             &self.config,
@@ -244,7 +283,7 @@ impl Engine {
             at,
         );
         let event = AuditEvent {
-            seq: state.next_seq,
+            seq: 0,
             at,
             kind: AuditKind::ValidationEvaluated,
             order_id: None,
@@ -260,16 +299,20 @@ impl Engine {
             order: None,
             detail: None,
         };
-        state.next_seq += 1;
-        state.events.push(event);
-        self.persist(&state).await?;
+        self.persist_event(&mut state, event).await?;
         Ok(ValidateResult {
             dry_run: true,
             decision,
         })
     }
 
-    /// Idempotent paper submission.
+    /// Idempotent paper submission with two-stage audit persistence:
+    /// 1. Persist `OrderSubmitted` intent before calling the broker (if this fails,
+    ///    the broker is never called and in-memory state is untouched).
+    /// 2. Call the broker adapter.
+    /// 3. Persist the final broker outcome (`Filled` or `Rejected`). If step 3 fails,
+    ///    in-memory state and idempotency index retain the broker outcome to prevent
+    ///    duplicate submission and the caller receives `AuditPersistFailedAfterSubmit`.
     pub async fn submit(
         &self,
         request: OrderRequest,
@@ -282,10 +325,19 @@ impl Engine {
                 message: "order_submit requires a non-empty idempotency_key".into(),
             });
         };
-        if self.config.enforce_idempotency_key && key.len() > 200 {
+        if key.chars().count() > self.config.max_idempotency_key_len {
             return Err(EngineError::InvalidRequest {
                 code: "invalid_idempotency_key",
-                message: "idempotency_key must be at most 200 characters".into(),
+                message: format!(
+                    "idempotency_key must be at most {} characters",
+                    self.config.max_idempotency_key_len
+                ),
+            });
+        }
+        if key.chars().any(char::is_control) {
+            return Err(EngineError::InvalidRequest {
+                code: "invalid_idempotency_key",
+                message: "idempotency_key must not contain control characters".into(),
             });
         }
         let hash = request.payload_hash();
@@ -298,7 +350,7 @@ impl Engine {
                 .cloned()
                 .ok_or_else(|| EngineError::CorruptLedger(existing_id.clone()))?;
             if existing.request_hash == hash {
-                push_event(
+                self.persist_event(
                     &mut state,
                     AuditEvent {
                         seq: 0,
@@ -312,14 +364,14 @@ impl Engine {
                         order: None,
                         detail: None,
                     },
-                );
-                self.persist(&state).await?;
+                )
+                .await?;
                 return Ok(SubmitResult {
                     replayed: true,
                     order: existing,
                 });
             }
-            push_event(
+            self.persist_event(
                 &mut state,
                 AuditEvent {
                     seq: 0,
@@ -333,13 +385,13 @@ impl Engine {
                     order: None,
                     detail: Some(json!({"existing_request_hash": existing.request_hash})),
                 },
-            );
-            self.persist(&state).await?;
+            )
+            .await?;
             return Err(EngineError::IdempotencyConflict { key });
         }
 
-        let day = guard::trading_day(at);
-        let usage = Self::usage_for(&state, &day);
+        let day = guard::trading_day(request.market, at);
+        let usage = Self::usage_for(&state, request.market, &day);
         let price = self.resolve_price(&request);
         let decision = guard::evaluate(
             &self.config,
@@ -366,15 +418,15 @@ impl Engine {
             record
                 .transition(OrderStatus::Rejected, at, "guard rejected")
                 .map_err(|e| EngineError::Broker(e.to_string()))?;
+            self.persist_event(
+                &mut state,
+                order_event(at, AuditKind::OrderRejected, &record, "rejected"),
+            )
+            .await?;
             state
                 .idempotency
                 .insert(key.clone(), record.order_id.clone());
             state.orders.insert(record.order_id.clone(), record.clone());
-            push_event(
-                &mut state,
-                order_event(at, AuditKind::OrderRejected, &record, "rejected"),
-            );
-            self.persist(&state).await?;
             return Ok(SubmitResult {
                 replayed: false,
                 order: record,
@@ -389,7 +441,20 @@ impl Engine {
             .transition(OrderStatus::Submitted, at, "sent to paper broker")
             .map_err(|e| EngineError::Broker(e.to_string()))?;
 
-        // Marketability uses the market reference price, not the limit price.
+        // Stage 1: durably record intent before touching the broker. If this fails,
+        // the broker is never called and in-memory state remains clean.
+        self.persist_event(
+            &mut state,
+            order_event(at, AuditKind::OrderSubmitted, &record, "submitted"),
+        )
+        .await?;
+        state
+            .idempotency
+            .insert(key.clone(), record.order_id.clone());
+        state.orders.insert(record.order_id.clone(), record.clone());
+
+        // Stage 2: call broker adapter. Marketability uses the market reference
+        // price, not the limit price.
         let market_reference = request
             .reference_price
             .or_else(|| self.config.reference_prices.get(&request.symbol).copied());
@@ -400,7 +465,14 @@ impl Engine {
             .await
             .map_err(|e| EngineError::Broker(e.to_string()))?;
 
-        let kind = match outcome {
+        let final_kind = match outcome {
+            SubmitOutcome::Working => {
+                // Stage 1 already persisted the Submitted state durably.
+                return Ok(SubmitResult {
+                    replayed: false,
+                    order: record,
+                });
+            }
             SubmitOutcome::Filled { price, quantity } => {
                 record.fill_price = Some(price);
                 record.filled_quantity = Some(quantity);
@@ -409,7 +481,6 @@ impl Engine {
                     .map_err(|e| EngineError::Broker(e.to_string()))?;
                 AuditKind::OrderFilled
             }
-            SubmitOutcome::Working => AuditKind::OrderSubmitted,
             SubmitOutcome::Rejected { reason } => {
                 record.counted = false;
                 record.reasons.push(Reason::new("broker_rejected", reason));
@@ -420,11 +491,22 @@ impl Engine {
             }
         };
 
-        state.idempotency.insert(key, record.order_id.clone());
+        // Keep in-memory state aligned with the broker outcome even if Stage 3
+        // persistence fails, so an immediate retry never double-submits.
         state.orders.insert(record.order_id.clone(), record.clone());
         let decision_label = record.status.as_str().to_string();
-        push_event(&mut state, order_event(at, kind, &record, &decision_label));
-        self.persist(&state).await?;
+        if let Err(source) = self
+            .persist_event(
+                &mut state,
+                order_event(at, final_kind, &record, &decision_label),
+            )
+            .await
+        {
+            return Err(EngineError::AuditPersistFailedAfterSubmit {
+                order_id: record.order_id,
+                source,
+            });
+        }
         Ok(SubmitResult {
             replayed: false,
             order: record,
@@ -461,7 +543,7 @@ impl Engine {
 
         if record.status != OrderStatus::Submitted {
             let status = record.status.as_str().to_string();
-            push_event(
+            self.persist_event(
                 &mut state,
                 AuditEvent {
                     seq: 0,
@@ -475,8 +557,8 @@ impl Engine {
                     order: None,
                     detail: None,
                 },
-            );
-            self.persist(&state).await?;
+            )
+            .await?;
             return Err(EngineError::NotCancellable {
                 order_id: record.order_id.clone(),
                 status,
@@ -496,12 +578,12 @@ impl Engine {
                 status: e.from.to_string(),
             })?;
         record.counted = false;
-        state.orders.insert(record.order_id.clone(), record.clone());
-        push_event(
+        self.persist_event(
             &mut state,
             order_event(at, AuditKind::OrderCancelled, &record, "cancelled"),
-        );
-        self.persist(&state).await?;
+        )
+        .await?;
+        state.orders.insert(record.order_id.clone(), record.clone());
         Ok(record)
     }
 
@@ -543,7 +625,8 @@ impl Engine {
         })
     }
 
-    /// Toggle or set the global kill switch. The change is persisted.
+    /// Toggle or set the global kill switch. The change is persisted before
+    /// updating in-memory state.
     pub async fn set_paused(
         &self,
         paused: Option<bool>,
@@ -553,8 +636,7 @@ impl Engine {
         let mut state = self.state.lock().await;
         let next = paused.unwrap_or(!state.paused);
         let previous = state.paused;
-        state.paused = next;
-        push_event(
+        self.persist_event(
             &mut state,
             AuditEvent {
                 seq: 0,
@@ -568,8 +650,9 @@ impl Engine {
                 order: None,
                 detail: Some(json!({"paused": next, "previous": previous})),
             },
-        );
-        self.persist(&state).await?;
+        )
+        .await?;
+        state.paused = next;
         Ok(next)
     }
 }
@@ -583,12 +666,6 @@ impl RestoreHook for crate::broker::PaperBrokerAdapter {
     fn restore(&self, orders: &[OrderRecord]) {
         self.restore_from_orders(orders);
     }
-}
-
-fn push_event(state: &mut EngineState, mut event: AuditEvent) {
-    event.seq = state.next_seq;
-    state.next_seq += 1;
-    state.events.push(event);
 }
 
 fn order_event(

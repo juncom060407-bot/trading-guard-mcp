@@ -14,6 +14,7 @@ use serde::{Deserialize, Serialize};
 use serde_json::Value;
 
 pub const LEDGER_VERSION: u32 = 1;
+pub const LOCK_FILE: &str = ".ledger.lock";
 
 /// Kind of audited action.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
@@ -58,6 +59,12 @@ struct LedgerFile {
     events: Vec<AuditEvent>,
 }
 
+#[derive(Serialize)]
+struct LedgerFileRef<'a> {
+    version: u32,
+    events: &'a [AuditEvent],
+}
+
 #[derive(Debug, thiserror::Error)]
 pub enum LedgerError {
     #[error("ledger I/O error: {0}")]
@@ -68,6 +75,8 @@ pub enum LedgerError {
     Version(u32),
     #[error("ledger task failed: {0}")]
     Join(String),
+    #[error("ledger directory is locked by another process: {0}")]
+    Locked(String),
 }
 
 /// Handle to the on-disk ledger.
@@ -95,14 +104,39 @@ impl Ledger {
     /// Create the data directory (0700) and verify it is writable.
     pub fn prepare_dir(&self) -> Result<(), LedgerError> {
         ensure_private_dir(&self.dir)?;
-        let probe = self.dir.join(".write-probe");
-        {
+        let probe = self
+            .dir
+            .join(format!(".write-probe-{}", uuid::Uuid::new_v4().simple()));
+        let res = (|| -> Result<(), LedgerError> {
             let mut f = open_private(&probe, true)?;
             f.write_all(b"ok")?;
             f.sync_all()?;
+            Ok(())
+        })();
+        let _ = fs::remove_file(&probe);
+        res
+    }
+
+    /// Acquire a non-blocking exclusive process lock on the data directory.
+    pub fn acquire_lock(&self) -> Result<File, LedgerError> {
+        ensure_private_dir(&self.dir)?;
+        let lock_path = self.dir.join(LOCK_FILE);
+        let mut opts = OpenOptions::new();
+        opts.read(true).write(true).create(true);
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::OpenOptionsExt;
+            opts.mode(0o600);
         }
-        fs::remove_file(&probe)?;
-        Ok(())
+        let file = opts.open(&lock_path)?;
+        set_private_file(&lock_path)?;
+        match file.try_lock() {
+            Ok(()) => Ok(file),
+            Err(std::fs::TryLockError::WouldBlock) => {
+                Err(LedgerError::Locked(lock_path.display().to_string()))
+            }
+            Err(std::fs::TryLockError::Error(e)) => Err(LedgerError::Io(e)),
+        }
     }
 
     /// Load events. A missing ledger yields an empty list.
@@ -125,28 +159,35 @@ impl Ledger {
     pub fn save_blocking(&self, events: &[AuditEvent]) -> Result<(), LedgerError> {
         ensure_private_dir(&self.dir)?;
         let tmp = self.dir.join(format!(
-            ".{}.tmp",
+            ".{}.{}.tmp",
             self.path
                 .file_name()
                 .and_then(|n| n.to_str())
-                .unwrap_or("ledger")
+                .unwrap_or("ledger"),
+            uuid::Uuid::new_v4().simple()
         ));
-        {
-            let file = open_private(&tmp, true)?;
-            let mut writer = BufWriter::new(file);
-            let doc = LedgerFile {
-                version: LEDGER_VERSION,
-                events: events.to_vec(),
-            };
-            serde_json::to_writer(&mut writer, &doc)?;
-            writer.write_all(b"\n")?;
-            writer.flush()?;
-            writer.get_ref().sync_all().map_err(LedgerError::Io)?;
+        let result = (|| -> Result<(), LedgerError> {
+            {
+                let file = open_private(&tmp, true)?;
+                let mut writer = BufWriter::new(file);
+                let doc = LedgerFileRef {
+                    version: LEDGER_VERSION,
+                    events,
+                };
+                serde_json::to_writer(&mut writer, &doc)?;
+                writer.write_all(b"\n")?;
+                writer.flush()?;
+                writer.get_ref().sync_all().map_err(LedgerError::Io)?;
+            }
+            set_private_file(&tmp)?;
+            fs::rename(&tmp, &self.path)?;
+            fsync_dir(&self.dir)?;
+            Ok(())
+        })();
+        if result.is_err() {
+            let _ = fs::remove_file(&tmp);
         }
-        set_private_file(&tmp)?;
-        fs::rename(&tmp, &self.path)?;
-        fsync_dir(&self.dir)?;
-        Ok(())
+        result
     }
 
     /// Persist on the blocking thread pool.

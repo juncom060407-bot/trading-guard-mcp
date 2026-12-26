@@ -3,7 +3,7 @@
 use std::sync::Arc;
 
 use axum::body::Bytes;
-use axum::extract::State;
+use axum::extract::{DefaultBodyLimit, State};
 use axum::http::{header, HeaderMap, StatusCode};
 use axum::response::{IntoResponse, Response};
 use axum::routing::{get, post};
@@ -14,6 +14,9 @@ use subtle::ConstantTimeEq;
 
 use crate::engine::Engine;
 use crate::mcp;
+
+/// Maximum accepted HTTP request body size for `POST /mcp` (1 MiB).
+pub const MAX_BODY_BYTES: usize = 1024 * 1024;
 
 #[derive(Clone)]
 pub struct AppState {
@@ -36,6 +39,7 @@ pub fn router(state: AppState) -> Router {
     Router::new()
         .route("/health", get(health))
         .route("/mcp", post(mcp_endpoint))
+        .layer(DefaultBodyLimit::max(MAX_BODY_BYTES))
         .with_state(state)
 }
 
@@ -51,7 +55,7 @@ async fn health(State(state): State<AppState>) -> impl IntoResponse {
     }))
 }
 
-/// Constant-time bearer check over SHA-256 digests.
+/// Constant-time bearer check over SHA-256 digests (RFC 9110 case-insensitive scheme).
 pub fn bearer_authorized(headers: &HeaderMap, expected: &[u8; 32]) -> bool {
     let Some(value) = headers
         .get(header::AUTHORIZATION)
@@ -59,13 +63,17 @@ pub fn bearer_authorized(headers: &HeaderMap, expected: &[u8; 32]) -> bool {
     else {
         return false;
     };
-    let Some(token) = value
-        .strip_prefix("Bearer ")
-        .or_else(|| value.strip_prefix("bearer "))
-    else {
+    let Some((scheme, token)) = value.trim().split_once(char::is_whitespace) else {
         return false;
     };
-    let presented: [u8; 32] = Sha256::digest(token.trim().as_bytes()).into();
+    if !scheme.eq_ignore_ascii_case("bearer") {
+        return false;
+    }
+    let token = token.trim();
+    if token.is_empty() {
+        return false;
+    }
+    let presented: [u8; 32] = Sha256::digest(token.as_bytes()).into();
     presented.ct_eq(expected).into()
 }
 
@@ -75,7 +83,11 @@ async fn mcp_endpoint(State(state): State<AppState>, headers: HeaderMap, body: B
             return (
                 StatusCode::UNAUTHORIZED,
                 [(header::WWW_AUTHENTICATE, "Bearer")],
-                Json(json!({"error": "unauthorized"})),
+                Json(json!({
+                    "jsonrpc": "2.0",
+                    "id": null,
+                    "error": { "code": -32001, "message": "unauthorized" }
+                })),
             )
                 .into_response();
         }

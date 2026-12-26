@@ -546,3 +546,356 @@ async fn bearer_auth_protects_mcp_but_not_health() {
         .unwrap();
     assert_eq!(health.status(), StatusCode::OK);
 }
+
+struct CountingBroker {
+    inner: PaperBrokerAdapter,
+    submit_calls: std::sync::atomic::AtomicUsize,
+}
+
+impl CountingBroker {
+    fn new(cash: Decimal) -> Self {
+        Self {
+            inner: PaperBrokerAdapter::new(cash, false),
+            submit_calls: std::sync::atomic::AtomicUsize::new(0),
+        }
+    }
+
+    fn calls(&self) -> usize {
+        self.submit_calls.load(std::sync::atomic::Ordering::SeqCst)
+    }
+}
+
+impl trading_guard_mcp::broker::BrokerAdapter for CountingBroker {
+    fn name(&self) -> &'static str {
+        "counting-paper"
+    }
+
+    fn submit_order<'a>(
+        &'a self,
+        order: &'a trading_guard_mcp::broker::BrokerOrder,
+    ) -> trading_guard_mcp::broker::BoxFuture<
+        'a,
+        Result<trading_guard_mcp::broker::SubmitOutcome, trading_guard_mcp::broker::BrokerError>,
+    > {
+        self.submit_calls
+            .fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+        self.inner.submit_order(order)
+    }
+
+    fn cancel_order<'a>(
+        &'a self,
+        order_id: &'a str,
+    ) -> trading_guard_mcp::broker::BoxFuture<'a, Result<(), trading_guard_mcp::broker::BrokerError>>
+    {
+        self.inner.cancel_order(order_id)
+    }
+
+    fn get_positions(
+        &self,
+    ) -> trading_guard_mcp::broker::BoxFuture<
+        '_,
+        Result<Vec<trading_guard_mcp::broker::Position>, trading_guard_mcp::broker::BrokerError>,
+    > {
+        self.inner.get_positions()
+    }
+
+    fn get_cash_balance(
+        &self,
+    ) -> trading_guard_mcp::broker::BoxFuture<
+        '_,
+        Result<Decimal, trading_guard_mcp::broker::BrokerError>,
+    > {
+        self.inner.get_cash_balance()
+    }
+}
+
+#[tokio::test]
+async fn second_engine_open_on_same_dir_fails_due_to_exclusive_lock() {
+    let dir = tempfile::tempdir().unwrap();
+    let (first, _) = open_engine(dir.path(), GuardConfig::default()).await;
+
+    let paper = Arc::new(PaperBrokerAdapter::new(d(100_000), false));
+    let ledger = Ledger::new(dir.path(), "audit-ledger.json");
+    let err = Engine::open(
+        GuardConfig::default(),
+        MarketCalendar::new(),
+        ledger,
+        paper,
+        None,
+    )
+    .await
+    .err()
+    .expect("second Engine::open must fail while lock is held");
+    assert_eq!(err.code(), "ledger_error");
+
+    drop(first);
+    let (_reopened, _) = open_engine(dir.path(), GuardConfig::default()).await;
+}
+
+#[tokio::test]
+async fn concurrent_submit_with_same_idempotency_key_invokes_broker_once() {
+    let dir = tempfile::tempdir().unwrap();
+    let broker = Arc::new(CountingBroker::new(d(100_000)));
+    let ledger = Ledger::new(dir.path(), "audit-ledger.json");
+    let engine = Arc::new(
+        Engine::open(
+            GuardConfig::default(),
+            MarketCalendar::new(),
+            ledger,
+            broker.clone(),
+            None,
+        )
+        .await
+        .unwrap(),
+    );
+
+    let mut handles = Vec::new();
+    for _ in 0..12 {
+        let eng = engine.clone();
+        handles.push(tokio::spawn(async move {
+            eng.submit(order("same-key-1", "ABC", 5, 100), open_us())
+                .await
+                .unwrap()
+        }));
+    }
+
+    let mut fresh = 0usize;
+    let mut replayed = 0usize;
+    let mut ids = std::collections::BTreeSet::new();
+    for h in handles {
+        let res = h.await.unwrap();
+        ids.insert(res.order.order_id.clone());
+        if res.replayed {
+            replayed += 1;
+        } else {
+            fresh += 1;
+        }
+    }
+    assert_eq!(broker.calls(), 1);
+    assert_eq!(fresh, 1);
+    assert_eq!(replayed, 11);
+    assert_eq!(ids.len(), 1);
+}
+
+#[tokio::test]
+async fn concurrent_submits_at_daily_limit_never_exceed_budget() {
+    let dir = tempfile::tempdir().unwrap();
+    let cfg = GuardConfig {
+        max_order_notional: d(2_000),
+        max_daily_notional: d(5_000),
+        max_daily_orders: 20,
+        ..GuardConfig::default()
+    };
+    let (engine, _) = open_engine(dir.path(), cfg).await;
+
+    let mut handles = Vec::new();
+    for i in 0..10 {
+        let eng = engine.clone();
+        handles.push(tokio::spawn(async move {
+            eng.submit(order(&format!("budget-{i}"), "ABC", 15, 100), open_us())
+                .await
+                .unwrap()
+        }));
+    }
+
+    let mut filled = 0usize;
+    let mut rejected = 0usize;
+    for h in handles {
+        let res = h.await.unwrap();
+        match res.order.status {
+            OrderStatus::Filled => filled += 1,
+            OrderStatus::Rejected => rejected += 1,
+            other => panic!("unexpected status {other:?}"),
+        }
+    }
+    // 3 * $1,500 = $4,500 <= $5,000; 4th would be $6,000 > $5,000.
+    assert_eq!(filled, 3);
+    assert_eq!(rejected, 7);
+}
+
+#[test]
+fn overflow_notional_and_order_count_produce_distinct_guard_reasons() {
+    let cfg = GuardConfig::default();
+    let cal = MarketCalendar::new();
+
+    let huge_req = OrderRequest {
+        idempotency_key: Some("ovf-1".into()),
+        symbol: "ABC".into(),
+        side: Side::Buy,
+        quantity: Decimal::MAX,
+        order_type: OrderType::Market,
+        limit_price: None,
+        reference_price: Some(d(2)),
+        market: Market::Us,
+    };
+    let dec = trading_guard_mcp::guard::evaluate(
+        &cfg,
+        false,
+        &cal,
+        &trading_guard_mcp::guard::DailyUsage::default(),
+        &huge_req,
+        huge_req.reference_price,
+        open_us(),
+    );
+    assert!(!dec.allowed);
+    let codes: Vec<&str> = dec.reasons.iter().map(|r| r.code.as_str()).collect();
+    assert!(codes.contains(&"notional_overflow"), "{codes:?}");
+    assert!(!codes.contains(&"price_unavailable"), "{codes:?}");
+
+    let max_orders_usage = trading_guard_mcp::guard::DailyUsage {
+        trading_day: "2026-06-02".into(),
+        notional: Decimal::ZERO,
+        orders: u32::MAX,
+    };
+    let normal_req = order("ovf-2", "ABC", 1, 100);
+    let dec2 = trading_guard_mcp::guard::evaluate(
+        &cfg,
+        false,
+        &cal,
+        &max_orders_usage,
+        &normal_req,
+        normal_req.reference_price,
+        open_us(),
+    );
+    assert!(!dec2.allowed);
+    let codes2: Vec<&str> = dec2.reasons.iter().map(|r| r.code.as_str()).collect();
+    assert!(codes2.contains(&"order_count_overflow"), "{codes2:?}");
+}
+
+#[tokio::test]
+async fn market_local_trading_day_isolates_us_and_kr_usage_and_utc_midnight() {
+    let dir = tempfile::tempdir().unwrap();
+    let cfg = GuardConfig {
+        allow_closed_market: true,
+        max_order_notional: d(5_000),
+        max_daily_notional: d(5_000),
+        ..GuardConfig::default()
+    };
+    let (engine, _) = open_engine(dir.path(), cfg).await;
+
+    // 2026-06-02 15:00 EDT = 2026-06-02 19:00 UTC (US local date 2026-06-02)
+    let us_afternoon = local_instant(Market::Us, 2026, 6, 2, 15, 0).unwrap();
+    // 2026-06-02 21:00 EDT = 2026-06-03 01:00 UTC (STILL US local date 2026-06-02!)
+    let us_evening = local_instant(Market::Us, 2026, 6, 2, 21, 0).unwrap();
+
+    let r1 = engine
+        .submit(order("us-1", "ABC", 30, 100), us_afternoon)
+        .await
+        .unwrap();
+    assert_eq!(r1.order.status, OrderStatus::Filled);
+    assert_eq!(r1.order.trading_day, "2026-06-02");
+
+    // Second US order across UTC midnight still shares the 2026-06-02 US daily limit ($3,000 + $3,000 > $5,000).
+    let r2 = engine
+        .submit(order("us-2", "ABC", 30, 100), us_evening)
+        .await
+        .unwrap();
+    assert_eq!(r2.order.status, OrderStatus::Rejected);
+    assert!(r2
+        .order
+        .reasons
+        .iter()
+        .any(|r| r.code == "max_daily_notional_exceeded"));
+
+    // KR order on the same instant uses KR's own market-local bucket (does not collide with US USD usage).
+    let mut kr_req = order("kr-1", "005930", 30, 100);
+    kr_req.market = Market::Kr;
+    let r3 = engine.submit(kr_req, us_evening).await.unwrap();
+    assert_eq!(r3.order.status, OrderStatus::Filled);
+    assert_eq!(r3.order.trading_day, "2026-06-03");
+
+    let st = engine.status(us_evening).await;
+    assert_eq!(st.usage_by_market["US"].notional, d(3_000));
+    assert_eq!(st.usage_by_market["KR"].notional, d(3_000));
+}
+
+#[tokio::test]
+async fn stage1_persist_failure_prevents_broker_call_and_preserves_state() {
+    let dir = tempfile::tempdir().unwrap();
+    let broker = Arc::new(CountingBroker::new(d(100_000)));
+    let ledger = Ledger::new(dir.path(), "audit-ledger.json");
+    let engine = Engine::open(
+        GuardConfig::default(),
+        MarketCalendar::new(),
+        ledger,
+        broker.clone(),
+        None,
+    )
+    .await
+    .unwrap();
+
+    // Sabotage ledger path by placing a directory where the ledger file must be renamed.
+    std::fs::create_dir(dir.path().join("audit-ledger.json")).unwrap();
+
+    let err = engine
+        .submit(order("fail-stage1", "ABC", 5, 100), open_us())
+        .await
+        .unwrap_err();
+    assert_eq!(err.code(), "ledger_error");
+    // Broker must NEVER have been called, and in-memory history must remain empty.
+    assert_eq!(broker.calls(), 0);
+    assert!(engine.history(10).await.is_empty());
+}
+
+#[tokio::test]
+async fn oversized_body_and_case_insensitive_bearer_with_jsonrpc_401() {
+    let dir = tempfile::tempdir().unwrap();
+    let (engine, _) = open_engine(dir.path(), GuardConfig::default()).await;
+    let app = router(AppState::new(engine, Some("guard-secret")));
+
+    // 1. Oversized body (> 1 MiB) -> 413 Payload Too Large
+    let big = vec![b'x'; trading_guard_mcp::server::MAX_BODY_BYTES + 64];
+    let resp = app
+        .clone()
+        .oneshot(
+            Request::builder()
+                .method("POST")
+                .uri("/mcp")
+                .header(header::AUTHORIZATION, "BEARER guard-secret")
+                .body(Body::from(big))
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(resp.status(), StatusCode::PAYLOAD_TOO_LARGE);
+
+    // 2. Case-insensitive BEARER succeeds
+    let ping = json!({"jsonrpc": "2.0", "id": 7, "method": "ping"}).to_string();
+    let resp = app
+        .clone()
+        .oneshot(
+            Request::builder()
+                .method("POST")
+                .uri("/mcp")
+                .header(header::AUTHORIZATION, "BEARER guard-secret")
+                .body(Body::from(ping.clone()))
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(resp.status(), StatusCode::OK);
+
+    // 3. Invalid token -> 401 with WWW-Authenticate: Bearer and JSON-RPC 2.0 error
+    let resp = app
+        .oneshot(
+            Request::builder()
+                .method("POST")
+                .uri("/mcp")
+                .header(header::AUTHORIZATION, "Bearer   ")
+                .body(Body::from(ping))
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(resp.status(), StatusCode::UNAUTHORIZED);
+    assert_eq!(
+        resp.headers()
+            .get(header::WWW_AUTHENTICATE)
+            .and_then(|v| v.to_str().ok()),
+        Some("Bearer")
+    );
+    let bytes = resp.into_body().collect().await.unwrap().to_bytes();
+    let body: Value = serde_json::from_slice(&bytes).unwrap();
+    assert_eq!(body["jsonrpc"], "2.0");
+    assert_eq!(body["error"]["code"], -32001);
+}

@@ -6,8 +6,8 @@ use std::path::{Path, PathBuf};
 use rust_decimal::Decimal;
 use serde::{Deserialize, Serialize};
 
-fn default_true() -> bool {
-    true
+fn default_max_idempotency_key_len() -> usize {
+    200
 }
 
 fn d(v: i64) -> Decimal {
@@ -23,9 +23,9 @@ pub struct GuardConfig {
     pub paused: bool,
     /// Maximum notional value of a single order.
     pub max_order_notional: Decimal,
-    /// Maximum cumulative notional per UTC trading day.
+    /// Maximum cumulative notional per market-local trading day.
     pub max_daily_notional: Decimal,
-    /// Maximum number of accepted orders per UTC trading day.
+    /// Maximum number of accepted orders per market-local trading day.
     pub max_daily_orders: u32,
     /// If non-empty, only these symbols may be traded.
     pub allowed_symbols: Vec<String>,
@@ -43,9 +43,9 @@ pub struct GuardConfig {
     pub calendar_override_path: Option<PathBuf>,
     /// Ledger file name inside the data directory.
     pub ledger_file: String,
-    /// Require idempotency keys to be at least this long.
-    #[serde(default = "default_true")]
-    pub enforce_idempotency_key: bool,
+    /// Maximum accepted length (in characters) of an idempotency key.
+    #[serde(default = "default_max_idempotency_key_len")]
+    pub max_idempotency_key_len: usize,
 }
 
 impl Default for GuardConfig {
@@ -63,7 +63,7 @@ impl Default for GuardConfig {
             reference_prices: BTreeMap::new(),
             calendar_override_path: None,
             ledger_file: "audit-ledger.json".to_string(),
-            enforce_idempotency_key: true,
+            max_idempotency_key_len: default_max_idempotency_key_len(),
         }
     }
 }
@@ -137,6 +137,11 @@ impl GuardConfig {
         }
         if self.max_daily_orders == 0 {
             return Err(invalid("max_daily_orders must be at least 1"));
+        }
+        if !(1..=1024).contains(&self.max_idempotency_key_len) {
+            return Err(invalid(
+                "max_idempotency_key_len must be between 1 and 1024",
+            ));
         }
         if self.paper_starting_cash < Decimal::ZERO {
             return Err(invalid("paper_starting_cash cannot be negative"));

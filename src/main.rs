@@ -1,5 +1,7 @@
 //! Command-line entry point.
 
+#![forbid(unsafe_code)]
+
 use std::net::SocketAddr;
 use std::path::PathBuf;
 use std::sync::Arc;
@@ -110,6 +112,13 @@ async fn run() -> Result<(), Box<dyn std::error::Error>> {
 
     let token = std::env::var("TRADING_GUARD_TOKEN").ok();
     let auth = token.as_deref().is_some_and(|t| !t.trim().is_empty());
+    if !auth && !cli.bind.ip().is_loopback() {
+        return Err(format!(
+            "refusing to bind non-loopback address {} without authentication; set TRADING_GUARD_TOKEN",
+            cli.bind
+        )
+        .into());
+    }
     let app = router(AppState::new(Arc::new(engine), token.as_deref()));
 
     let listener = tokio::net::TcpListener::bind(cli.bind).await?;
@@ -120,9 +129,27 @@ async fn run() -> Result<(), Box<dyn std::error::Error>> {
         if auth { "bearer" } else { "disabled" }
     );
     axum::serve(listener, app)
-        .with_graceful_shutdown(async {
-            let _ = tokio::signal::ctrl_c().await;
-        })
+        .with_graceful_shutdown(shutdown_signal())
         .await?;
     Ok(())
+}
+
+async fn shutdown_signal() {
+    let ctrl_c = async {
+        let _ = tokio::signal::ctrl_c().await;
+    };
+    #[cfg(unix)]
+    let terminate = async {
+        if let Ok(mut sig) =
+            tokio::signal::unix::signal(tokio::signal::unix::SignalKind::terminate())
+        {
+            sig.recv().await;
+        }
+    };
+    #[cfg(not(unix))]
+    let terminate = std::future::pending::<()>();
+    tokio::select! {
+        _ = ctrl_c => {}
+        _ = terminate => {}
+    }
 }

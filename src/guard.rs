@@ -6,7 +6,7 @@ use chrono::{DateTime, Utc};
 use rust_decimal::Decimal;
 use serde::{Deserialize, Serialize};
 
-use crate::calendar::{MarketCalendar, SessionInfo};
+use crate::calendar::{Market, MarketCalendar, SessionInfo};
 use crate::config::GuardConfig;
 use crate::model::{OrderRequest, OrderType, Reason};
 
@@ -31,9 +31,12 @@ pub struct GuardDecision {
     pub usage_before: DailyUsage,
 }
 
-/// UTC calendar day used as the daily-limit window.
-pub fn trading_day(at: DateTime<Utc>) -> String {
-    at.format("%Y-%m-%d").to_string()
+/// Market-local calendar day (America/New_York for US, Asia/Seoul for KR)
+/// used as the per-market daily-limit window.
+pub fn trading_day(market: Market, at: DateTime<Utc>) -> String {
+    at.with_timezone(&market.timezone())
+        .format("%Y-%m-%d")
+        .to_string()
 }
 
 fn valid_symbol(symbol: &str) -> bool {
@@ -108,50 +111,67 @@ pub fn evaluate(
         OrderType::Limit => request.limit_price,
         OrderType::Market => resolved_price,
     };
+    let mut notional_overflow = false;
     let estimated_notional = match price_used {
         Some(p) if p > Decimal::ZERO && request.quantity > Decimal::ZERO => {
-            request.quantity.checked_mul(p)
+            match request.quantity.checked_mul(p) {
+                Some(n) => Some(n),
+                None => {
+                    notional_overflow = true;
+                    None
+                }
+            }
         }
         _ => None,
     };
-    match estimated_notional {
-        Some(n) => {
-            if n > cfg.max_order_notional {
-                reasons.push(Reason::new(
-                    "max_order_notional_exceeded",
-                    format!(
-                        "order notional {n} exceeds max_order_notional {}",
-                        cfg.max_order_notional
-                    ),
-                ));
-            }
-            if usage.notional + n > cfg.max_daily_notional {
-                reasons.push(Reason::new(
-                    "max_daily_notional_exceeded",
-                    format!(
-                        "daily notional {} + {n} exceeds max_daily_notional {}",
-                        usage.notional, cfg.max_daily_notional
-                    ),
-                ));
-            }
-        }
-        None => {
-            if request.quantity > Decimal::ZERO {
-                reasons.push(Reason::new(
-                    "price_unavailable",
-                    "cannot estimate notional: supply reference_price or configure a reference price",
-                ));
-            }
-        }
-    }
-    if usage.orders + 1 > cfg.max_daily_orders {
+    if notional_overflow {
         reasons.push(Reason::new(
+            "notional_overflow",
+            "order quantity * price exceeds representable decimal range",
+        ));
+    } else if let Some(n) = estimated_notional {
+        if n > cfg.max_order_notional {
+            reasons.push(Reason::new(
+                "max_order_notional_exceeded",
+                format!(
+                    "order notional {n} exceeds max_order_notional {}",
+                    cfg.max_order_notional
+                ),
+            ));
+        }
+        match usage.notional.checked_add(n) {
+            None => reasons.push(Reason::new(
+                "notional_overflow",
+                "cumulative daily notional exceeds representable decimal range",
+            )),
+            Some(total) if total > cfg.max_daily_notional => reasons.push(Reason::new(
+                "max_daily_notional_exceeded",
+                format!(
+                    "daily notional {} + {n} exceeds max_daily_notional {}",
+                    usage.notional, cfg.max_daily_notional
+                ),
+            )),
+            Some(_) => {}
+        }
+    } else if request.quantity > Decimal::ZERO && price_used.is_none() {
+        reasons.push(Reason::new(
+            "price_unavailable",
+            "cannot estimate notional: supply reference_price or configure a reference price",
+        ));
+    }
+    match usage.orders.checked_add(1) {
+        None => reasons.push(Reason::new(
+            "order_count_overflow",
+            "daily order count exceeds u32::MAX",
+        )),
+        Some(next) if next > cfg.max_daily_orders => reasons.push(Reason::new(
             "max_daily_orders_exceeded",
             format!(
                 "daily order count {} reached max_daily_orders {}",
                 usage.orders, cfg.max_daily_orders
             ),
-        ));
+        )),
+        Some(_) => {}
     }
 
     let session = calendar.session_at(request.market, at);
