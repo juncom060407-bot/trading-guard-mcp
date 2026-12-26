@@ -248,7 +248,9 @@ async fn call_tool(engine: &Engine, name: &str, args: Value) -> Result<Value, St
 }
 
 fn valid_initialize(params: &Value) -> bool {
-    params["protocolVersion"] == PROTOCOL_VERSION
+    params["protocolVersion"]
+        .as_str()
+        .is_some_and(|s| !s.trim().is_empty())
         && params["capabilities"].is_object()
         && ["name", "version"].iter().all(|field| {
             params["clientInfo"][*field]
@@ -294,7 +296,7 @@ pub async fn handle_message(engine: &Arc<Engine>, message: Value) -> Option<Valu
 
     let response = match req.method.as_str() {
         "initialize" if !req.params.as_ref().is_some_and(valid_initialize) => rpc_error(
-            id, -32602, format!("initialize requires protocolVersion {PROTOCOL_VERSION}, capabilities and clientInfo with name and version"), None,
+            id, -32602, "initialize requires a non-empty protocolVersion string, capabilities and clientInfo with name and version", None,
         ),
         "initialize" => rpc_result(
             id,

@@ -977,6 +977,57 @@ async fn sell_limit_uses_higher_fill_price_for_both_limits_and_usage() {
 }
 
 #[tokio::test]
+async fn restart_counts_sell_limit_at_execution_price_for_legacy_fills() {
+    let dir = tempfile::tempdir().unwrap();
+    let cfg = GuardConfig {
+        max_order_notional: d(200),
+        max_daily_notional: d(200),
+        ..Default::default()
+    };
+    let (engine, _) = open_engine(dir.path(), cfg.clone()).await;
+    // Acquire the share on the previous trading day so only the sale counts today.
+    engine
+        .as_ref()
+        .clone()
+        .with_clock(|| open_us() - chrono::Days::new(1))
+        .submit(order("buy", "ABC", 1, 100))
+        .await
+        .unwrap();
+    let sell = OrderRequest {
+        side: Side::Sell,
+        order_type: OrderType::Limit,
+        limit_price: Some(d(50)),
+        ..order("sell", "ABC", 1, 200)
+    };
+    let filled = engine.submit(sell).await.unwrap().order;
+    assert_eq!(filled.fill_price, Some(d(200)));
+    assert_eq!(engine.status(open_us()).await.usage.notional, d(200));
+    drop(engine);
+
+    let ledger = Ledger::new(dir.path(), &cfg.ledger_file);
+    let mut events = ledger.load().unwrap();
+    for stored in [Some(d(50)), None] {
+        let snapshot = events.last_mut().unwrap().order.as_mut().unwrap();
+        if let Some(notional) = stored {
+            snapshot["notional"] = json!(notional);
+        } else {
+            snapshot.as_object_mut().unwrap().remove("notional");
+        }
+        ledger.save_blocking(&events).unwrap();
+        let (recovered, _) = open_engine(dir.path(), cfg.clone()).await;
+        let status = recovered.status(open_us()).await;
+        assert_eq!(status.usage.notional, d(200));
+        assert_eq!(status.remaining_daily_notional, Decimal::ZERO);
+        let next = recovered.submit(order("next", "ABC", 1, 1)).await.unwrap();
+        assert!(next
+            .order
+            .reasons
+            .iter()
+            .any(|r| r.code == "max_daily_notional_exceeded"));
+    }
+}
+
+#[tokio::test]
 async fn same_timestamp_restart_replays_fills_by_seq_and_restores_working_orders() {
     let dir = tempfile::tempdir().unwrap();
     let cfg = GuardConfig::default();
@@ -1144,6 +1195,22 @@ async fn mcp_http_header_contract() {
 }
 
 #[tokio::test]
+async fn mcp_initialize_negotiates_the_server_version() {
+    let dir = tempfile::tempdir().unwrap();
+    let (engine, _) = open_engine(dir.path(), GuardConfig::default()).await;
+    let app = router(AppState::new(engine, None));
+    let (status, body) = rpc(
+        &app,
+        json!({"jsonrpc":"2.0","method":"initialize","id":"init","params":{
+            "protocolVersion":"2025-03-26","capabilities":{},"clientInfo":{"name":"test","version":"1"}
+        }}),
+        None,
+    ).await;
+    assert_eq!(status, StatusCode::OK);
+    assert_eq!(body["result"]["protocolVersion"], "2025-06-18");
+}
+
+#[tokio::test]
 async fn mcp_rejects_batches_invalid_ids_and_invalid_initialize() {
     let dir = tempfile::tempdir().unwrap();
     let (engine, _) = open_engine(dir.path(), GuardConfig::default()).await;
@@ -1161,7 +1228,10 @@ async fn mcp_rejects_batches_invalid_ids_and_invalid_initialize() {
         json!({"protocolVersion":"2025-06-18","capabilities":{}}),
         json!({"protocolVersion":"2025-06-18","clientInfo":{"name":"test","version":"1"}}),
         json!({"protocolVersion":"2025-06-18","capabilities":{},"clientInfo":{"name":"test"}}),
-        json!({"protocolVersion":"2025-03-26","capabilities":{},"clientInfo":{"name":"test","version":"1"}}),
+        json!({"capabilities":{},"clientInfo":{"name":"test","version":"1"}}),
+        json!({"protocolVersion":"","capabilities":{},"clientInfo":{"name":"test","version":"1"}}),
+        json!({"protocolVersion":"  ","capabilities":{},"clientInfo":{"name":"test","version":"1"}}),
+        json!({"protocolVersion":42,"capabilities":{},"clientInfo":{"name":"test","version":"1"}}),
     ] {
         let (_, body) = rpc(
             &app,

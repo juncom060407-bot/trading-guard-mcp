@@ -174,6 +174,25 @@ fn new_order_id() -> String {
     format!("ord-{}", uuid::Uuid::new_v4().simple())
 }
 
+fn recovered_fill_notional(snapshot: &Value) -> Result<Decimal, EngineError> {
+    #[derive(Deserialize)]
+    struct Fill {
+        filled_quantity: Decimal,
+        fill_price: Decimal,
+    }
+
+    let fill =
+        Fill::deserialize(snapshot).map_err(|e| EngineError::CorruptLedger(e.to_string()))?;
+    if fill.filled_quantity <= Decimal::ZERO || fill.fill_price <= Decimal::ZERO {
+        return Err(EngineError::CorruptLedger(
+            "invalid fill quantity or price".into(),
+        ));
+    }
+    fill.filled_quantity
+        .checked_mul(fill.fill_price)
+        .ok_or_else(|| EngineError::CorruptLedger("fill notional overflow".into()))
+}
+
 impl Engine {
     /// Build an engine, acquire an exclusive process lock on the ledger directory,
     /// and recover state from the ledger.
@@ -209,11 +228,19 @@ impl Engine {
                 AuditKind::OrderCancelled => OrderStatus::Cancelled,
                 _ => continue,
             };
-            let snapshot = event
+            let mut snapshot = event
                 .order
-                .as_ref()
-                .ok_or_else(|| EngineError::CorruptLedger("missing order snapshot".into()))?;
-            let record: OrderRecord = serde_json::from_value(snapshot.clone())
+                .clone()
+                .filter(Value::is_object)
+                .ok_or_else(|| {
+                    EngineError::CorruptLedger("missing or invalid order snapshot".into())
+                })?;
+            // Legacy fills may omit notional or store the limit-price estimate.
+            // Correct only the recovery copy, keeping the audit event intact.
+            if expected == OrderStatus::Filled {
+                snapshot["notional"] = json!(recovered_fill_notional(&snapshot)?);
+            }
+            let record: OrderRecord = serde_json::from_value(snapshot)
                 .map_err(|e| EngineError::CorruptLedger(e.to_string()))?;
             if record.status != expected
                 || event.order_id.as_ref() != Some(&record.order_id)
@@ -799,6 +826,15 @@ mod tests {
     use super::*;
     use crate::broker::PaperBrokerAdapter;
     use std::sync::{atomic::Ordering, Barrier};
+
+    #[test]
+    fn fill_notional_overflow_stops_recovery() {
+        let snapshot = json!({"filled_quantity": 2, "fill_price": Decimal::MAX, "notional": 50});
+        assert!(matches!(
+            recovered_fill_notional(&snapshot),
+            Err(EngineError::CorruptLedger(_))
+        ));
+    }
 
     async fn open(ledger: &Ledger) -> Engine {
         let cfg = GuardConfig::default();
