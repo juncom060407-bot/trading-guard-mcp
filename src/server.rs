@@ -1,0 +1,87 @@
+//! HTTP server: POST /mcp and GET /health, with optional bearer authentication.
+
+use std::sync::Arc;
+
+use axum::body::Bytes;
+use axum::extract::State;
+use axum::http::{header, HeaderMap, StatusCode};
+use axum::response::{IntoResponse, Response};
+use axum::routing::{get, post};
+use axum::{Json, Router};
+use serde_json::json;
+use sha2::{Digest, Sha256};
+use subtle::ConstantTimeEq;
+
+use crate::engine::Engine;
+use crate::mcp;
+
+#[derive(Clone)]
+pub struct AppState {
+    pub engine: Arc<Engine>,
+    /// SHA-256 of the configured bearer token, if authentication is enabled.
+    pub token_hash: Option<[u8; 32]>,
+}
+
+impl AppState {
+    pub fn new(engine: Arc<Engine>, token: Option<&str>) -> Self {
+        let token_hash = token
+            .map(str::trim)
+            .filter(|t| !t.is_empty())
+            .map(|t| Sha256::digest(t.as_bytes()).into());
+        Self { engine, token_hash }
+    }
+}
+
+pub fn router(state: AppState) -> Router {
+    Router::new()
+        .route("/health", get(health))
+        .route("/mcp", post(mcp_endpoint))
+        .with_state(state)
+}
+
+async fn health(State(state): State<AppState>) -> impl IntoResponse {
+    let status = state.engine.status(chrono::Utc::now()).await;
+    Json(json!({
+        "status": "ok",
+        "service": mcp::SERVER_NAME,
+        "version": mcp::SERVER_VERSION,
+        "paused": status.paused,
+        "dry_run": status.dry_run,
+        "auth_required": state.token_hash.is_some(),
+    }))
+}
+
+/// Constant-time bearer check over SHA-256 digests.
+pub fn bearer_authorized(headers: &HeaderMap, expected: &[u8; 32]) -> bool {
+    let Some(value) = headers
+        .get(header::AUTHORIZATION)
+        .and_then(|v| v.to_str().ok())
+    else {
+        return false;
+    };
+    let Some(token) = value
+        .strip_prefix("Bearer ")
+        .or_else(|| value.strip_prefix("bearer "))
+    else {
+        return false;
+    };
+    let presented: [u8; 32] = Sha256::digest(token.trim().as_bytes()).into();
+    presented.ct_eq(expected).into()
+}
+
+async fn mcp_endpoint(State(state): State<AppState>, headers: HeaderMap, body: Bytes) -> Response {
+    if let Some(expected) = &state.token_hash {
+        if !bearer_authorized(&headers, expected) {
+            return (
+                StatusCode::UNAUTHORIZED,
+                [(header::WWW_AUTHENTICATE, "Bearer")],
+                Json(json!({"error": "unauthorized"})),
+            )
+                .into_response();
+        }
+    }
+    match mcp::handle_body(&state.engine, &body).await {
+        Some(value) => (StatusCode::OK, Json(value)).into_response(),
+        None => StatusCode::ACCEPTED.into_response(),
+    }
+}
